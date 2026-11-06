@@ -83,6 +83,7 @@ executables:
     - matrix
     - mtl
     - optparse-applicative
+    - process
     - time
     - vector
     ghc-options:
