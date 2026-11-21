@@ -148,6 +148,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.StoreFileTest
       Hyperion.Scheduler.Test.TaskFilesTest
       Hyperion.Scheduler.Test.TaskMapTest
+      Hyperion.Scheduler.Test.TaskPriorityTest
       Hyperion.Scheduler.Test.WriteFileAtomicTest
       Paths_hyperion_scheduler
   hs-source-dirs:
