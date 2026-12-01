@@ -24,7 +24,7 @@ module Hyperion.Scheduler.FileService
   , fetchFilesToNode
   , deleteGlobalFiles
   , deleteFilesFromNode
-  , deleteFilesFromAllNodes
+  , deleteFilesFromHolders
   , reserveFilesOnNode
   , registerFilesOnNode
   , incrementActiveFileUsages
@@ -41,6 +41,7 @@ import Data.List                                           (partition)
 import Data.Map.Strict                                     (Map)
 import Data.Map.Strict                                     qualified as Map
 import Data.Set                                            (Set)
+import Data.Set                                            qualified as Set
 import Hyperion
 import Hyperion.Log                                        qualified as Log
 import Hyperion.Scheduler.Config                           (Config (..))
@@ -132,21 +133,22 @@ deleteGlobalFiles  = mapM . deleteGlobalFile
 deleteFilesFromNode :: FileService-> WorkerAddr -> [VirtualFilePath]  -> Process Response
 deleteFilesFromNode service node files = deleteFiles (getFileManager service node) files
 
--- TODO rename
-doOnAllNodes :: FileService -> (WorkerAddr -> Process a) -> Process (Map WorkerAddr a)
-doOnAllNodes service go =
-  Map.fromList <$> mapM go' (getNodes service)
-  where
-    go' addr = (addr, ) <$> go addr
-
--- TODO: This will send requests to all nodes, but ideally should only send to the nodes that have at least one file
-deleteFilesFromAllNodes :: FileService -> [VirtualFilePath] -> Process (Map WorkerAddr Response)
-deleteFilesFromAllNodes service files = doOnAllNodes service $ \node -> do
+-- | Delete node-local files, each on the nodes that hold it ('holders': the nodes on which a task with the path among its
+-- inputs or outputs reserved it). A path with no holders recorded is deleted on every node. The nodes are asked at the
+-- same time: each node's deletions are independent of the others'.
+--
+-- Asking every node about every path, one node after another, made each node's file manager handle every path (most of
+-- them absent on that node), and the cleanup loop's batches grew long enough on large runs to hold node-local disk.
+deleteFilesFromHolders :: FileService -> Map VirtualFilePath (Set WorkerAddr) -> [VirtualFilePath] -> Process (Map WorkerAddr Response)
+deleteFilesFromHolders service holders files = do
   unless (null globalFiles) $
-    Log.err $ "FileService: deleteFilesFromAllNodes: expected node-local file, but got global: " <> show globalFiles
-  deleteFilesFromNode service node localFiles
+    Log.err $ "FileService: deleteFilesFromHolders: expected node-local file, but got global: " <> show globalFiles
+  Map.fromList <$> mapConcurrently (\(addr, ps) -> (addr, ) <$> deleteFilesFromNode service addr ps) (Map.toList byNode)
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files
+    allNodes = Set.fromList (getNodes service)
+    byNode = Map.fromListWith (++)
+      [ (addr, [p]) | p <- localFiles, addr <- Set.toList (Map.findWithDefault allNodes p holders) ]
 
 reserveFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> WorkerAddr -> Process Response
 reserveFilesOnNode service fileSizes addr = reserveFiles (getFileManager service addr) fileSizes
