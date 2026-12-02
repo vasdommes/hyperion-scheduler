@@ -44,7 +44,8 @@ import Data.Set                                     qualified as Set
 import Data.Time.Clock                              (UTCTime, addUTCTime,
                                                      diffUTCTime,
                                                      getCurrentTime)
-import Hyperion                                     (Job, Process, RemoteError)
+import Hyperion                                     (Job, Process, RemoteError,
+                                                     WorkerAddr)
 import Hyperion.Log                                 qualified as Log
 import Hyperion.Scheduler.ConcurrentQueue           (ConcurrentQueue,
                                                      flushQueue, newQueue,
@@ -58,7 +59,7 @@ import Hyperion.Scheduler.FilePath                  (ClusterFilePath (..),
                                                      toClusterFilePath)
 import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      decrementActiveFileUsages,
-                                                     deleteFilesFromAllNodes,
+                                                     deleteFilesFromHolders,
                                                      deleteGlobalFiles,
                                                      fetchFilesToNode,
                                                      incrementActiveFileUsages,
@@ -167,6 +168,7 @@ runNodeLoop
   -> Lock
   -> Shared IO FileSizeMap
   -> Shared IO FilePathResolveMap
+  -> Shared IO (Map VirtualFilePath (Set WorkerAddr))
   -> ConcurrentQueue (EstimatedTask a)
   -> ConcurrentQueue (TaskRecord (EstimatedTask a))
   -> CPUAllocation (EstimatedTask a)
@@ -183,6 +185,7 @@ runNodeLoop
   taskQueueLock
   fileSizeMapVar
   pathResolveMapVar
+  holdersVar
   finishedTaskQueue
   taskRecordQueue
   initialAllocation = do
@@ -210,6 +213,11 @@ runNodeLoop
       let localFiles = Set.filter (isNodeLocal config) $ Set.union (taskInputPaths t) (taskOutputPaths t)
       localFileSizes <- liftIO $ Shared.withRead fileSizeMapVar $ flip Map.restrictKeys localFiles
       response <- reserveFilesOnNode fileService localFileSizes node.address
+      -- This node now holds, or will hold, these paths: 'cleanupLoop' deletes each path only on its holders.
+      case response of
+        ReserveSuccess -> liftIO $ Shared.withWrite_ holdersVar $
+          Map.unionWith Set.union (Map.fromSet (const (Set.singleton node.address)) localFiles)
+        _ -> pure ()
       return (response, localFileSizes)
 
     -- Try to take the first element of the taskQueue.
@@ -451,8 +459,10 @@ runNodeLoop
         allocation = allocateCpusToTasks InProgressRun freeCpus (NonEmpty.toList newTasks)
       runRemoteTasks allocation
 
-cleanupLoop :: Config -> FileService -> TChangeNotifier -> CleanupQueue -> Job ()
-cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
+cleanupLoop
+  :: Config -> FileService -> Shared IO (Map VirtualFilePath (Set WorkerAddr)) -> TChangeNotifier -> CleanupQueue
+  -> Job ()
+cleanupLoop config fileService holdersVar taskQueueNotifier cleanupQueue = lift go where
   go = do
     mPaths <- readAndFlushQueue cleanupQueue
     let
@@ -465,7 +475,9 @@ cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
         FileDoesNotExist -> pure ()
         _ -> do Log.err $ "Unexpected response: " <> show (response, localPaths)
 
-    localResponses <- deleteFilesFromAllNodes fileService localPaths
+    holders <- liftIO $ Shared.withRead holdersVar $ flip Map.restrictKeys (Set.fromList localPaths)
+    localResponses <- deleteFilesFromHolders fileService holders localPaths
+    liftIO $ Shared.withWrite_ holdersVar $ flip Map.withoutKeys (Set.fromList localPaths)
     mapM_ checkResponse localResponses
 
     globalResponses <- deleteGlobalFiles fileService globalPaths
@@ -658,6 +670,8 @@ runTaskMap config deadline taskMap = do
       -- Will be updated with actual file sizes as they are created.
       fileSizeMapVar <- liftIO $ newShared fileSizeEstimates
       pathResolveMapVar <- liftIO $ newShared Map.empty
+      -- The nodes holding each node-local path, recorded at each successful reservation.
+      holdersVar <- liftIO $ newShared Map.empty
       finishedTaskQueue <- newQueue
       taskRecordQueue <- newQueue
       cleanupQueue <- newQueue
@@ -699,6 +713,7 @@ runTaskMap config deadline taskMap = do
               taskQueueLock
               fileSizeMapVar
               pathResolveMapVar
+              holdersVar
               finishedTaskQueue
               taskRecordQueue
               alloc
@@ -713,7 +728,7 @@ runTaskMap config deadline taskMap = do
         nodeLoopHandleMap = fmap snd nodeLoopMap
         nodeStatusMap  = fmap fst nodeLoopMap
 
-      cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService taskQueueNotifier cleanupQueue
+      cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService holdersVar taskQueueNotifier cleanupQueue
       lift $ throwOnAsyncFailed cleanupLoopHandle
 
       finished <- finishesBefore deadline $ monitorProgressAndDeps
