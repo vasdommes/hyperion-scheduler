@@ -9,6 +9,8 @@ module Hyperion.Scheduler.RunTasks.TaskPriority
   ( TaskPriority
   , taskPriority
   , mkTaskPriorityHelper
+  , CriticalPathPriority (..)
+  , criticalPathPriorities
   )
 where
 
@@ -115,9 +117,16 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         cpusFromMem = round $ (fromIntegral $ node.cpus * fromIntegral (taskMemoryEstimate t) :: Double) / fromIntegral node.memory
 
   criticalPathPriorityMap :: IntMap CriticalPathPriority
-  criticalPathPriorityMap = IntMap.map (CriticalPathPriority . reverse) $
+  criticalPathPriorityMap =
+    criticalPathPriorities taskGraph.dependencyGraph taskGraph.revDependencyGraph criticalPathTimeMap
+
+-- | Each task's 'CriticalPathPriority' (see above), from the dependency graph, the reverse dependency graph and each task's
+-- critical path time: the maximal priority of its reverse dependencies, with its own critical path time appended.
+criticalPathPriorities :: Graph.Graph -> Graph.Graph -> IntMap NominalDiffTime -> IntMap CriticalPathPriority
+criticalPathPriorities dependencyGraph revDependencyGraph criticalPathTimeMap =
+  IntMap.map (CriticalPathPriority . reverse) $
     -- Accumulate lists of critical path priorities starting from the latest tasks.
-    go (Graph.topSort taskGraph.dependencyGraph) IntMap.empty
+    go (Graph.topSort dependencyGraph) IntMap.empty
     where
       go [] m = m
       go (v:vs) m = go vs m' where
@@ -128,8 +137,12 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         -- TODO: is it important? Shall we use Data.Sequence instead?
         criticalTimes = ownCriticalTime : revDepsCriticalTimes
         ownCriticalTime = criticalPathTimeMap IntMap.! v
-        revDeps = taskGraph.revDependencyGraph Array.! v
-        revDepsCriticalTimes = foldr max [] $ map (m IntMap.! ) revDeps
+        revDeps = revDependencyGraph Array.! v
+        -- The lists in m are stored own time first, so the maximal priority (compared from the root down, as
+        -- 'CriticalPathPriority' is) is the maximum of the reversed lists, not of the stored ones. Comparing the stored
+        -- lists picked the reverse dependency with the largest own time instead.
+        revDepsCriticalTimes = foldr maxRootFirst [] $ map (m IntMap.! ) revDeps
+        maxRootFirst a b = if reverse a >= reverse b then a else b
 
 taskPriority
   :: IsTask a
