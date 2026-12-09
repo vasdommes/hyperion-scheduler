@@ -15,7 +15,7 @@ module Hyperion.Scheduler.RunTasks
 )
 where
 
-import Control.Concurrent.STM                       (TVar, atomically, check,
+import Control.Concurrent.STM                       (TVar, atomically, retry,
                                                      newTVarIO, readTVar,
                                                      writeTVar)
 import Control.Concurrent.Utils                     (Lock, mkExclusiveLock,
@@ -82,7 +82,10 @@ import Hyperion.Scheduler.RunTasks.Shared           (Shared (..), newShared,
 import Hyperion.Scheduler.RunTasks.Shared           qualified as Shared
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
-                                                     distributeTasksToNodesWithScores)
+                                                     describeStalledTask,
+                                                     describeTasksExceedingNodeCpus,
+                                                     distributeTasksToNodesWithScores,
+                                                     tasksExceedingNodeCpus)
 import Hyperion.Scheduler.RunTasks.TaskPriority     (TaskPriority,
                                                      mkTaskPriorityHelper,
                                                      taskPriority)
@@ -137,13 +140,14 @@ type FileSizeMap = Map VirtualFilePath FileSize
 data IsNodeStalling a = NotStalling | StallingAt a
   deriving (Eq, Ord)
 
--- If all nodes are stalling at the same task (the first task in the taskQueue), then we cannot progress.
+-- If all nodes are stalling at the same task (the first task in the taskQueue), then we cannot progress:
+-- that task is returned.
 -- NB: if some node reports `StallingAt somePreviousTask`, then it is not global stalling yet.
--- allNodesStalling returns False in this case.
-allNodesStalling :: Ord a => [IsNodeStalling a] -> Bool
-allNodesStalling statuses = case nubOrd statuses of
-  [StallingAt _] -> True
-  _              -> False
+-- globalStallingAt returns Nothing in this case.
+globalStallingAt :: Ord a => [IsNodeStalling a] -> Maybe a
+globalStallingAt statuses = case nubOrd statuses of
+  [StallingAt t] -> Just t
+  _              -> Nothing
 
 -- | Handle tasks for a single node. When the NodeStatus in
 -- 'nodeStatusVar' changes, dequeue as many tasks as will fit given
@@ -486,14 +490,14 @@ cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
 monitorProgressAndDeps
   :: IsTask a
   => Config
-  -> TPrioQueue TaskPriority a
+  -> TPrioQueue TaskPriority (EstimatedTask a)
   -> TChangeNotifier
   -> Lock
-  -> ConcurrentQueue a
-  -> TaskGraph a
+  -> ConcurrentQueue (EstimatedTask a)
+  -> TaskGraph (EstimatedTask a)
   -> CleanupDependenciesMap
   -> CleanupQueue
-  -> Map Node (Shared IO NodeStatus, TVar (IsNodeStalling a))
+  -> Map Node (Shared IO NodeStatus, TVar (IsNodeStalling (EstimatedTask a)))
   -> ProgressMap
   -> Job ()
 monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue nodeStatusMap initProgressMap = do
@@ -502,8 +506,10 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
   start <- liftIO getCurrentTime
 
   monitorStallingHandle <- lift $ Async.asyncLinked $ Async.task $ do
-    waitForGlobalStalling
-    _ <- Log.throwError "All nodes are stalling: no tasks are running and the next task cannot be taken from the queue."
+    stalled <- waitForGlobalStalling
+    _ <- Log.throwError $
+      "All nodes are stalling: no tasks are running and the next task cannot be taken from the queue. "
+      <> describeStalledTask config (Map.keys nodeStatusMap) stalled
     return ()
   lift $ throwOnAsyncFailed monitorStallingHandle
 
@@ -549,13 +555,10 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
           lastReportTime' <- reportIfAfterInterval lastReportTime progressMap'
           go lastReportTime' depCounts' cleanupDepCounts' progressMap'
 
-    -- Wait until all nodes are stalling.
-    waitForGlobalStalling :: Process ()
+    -- Wait until all nodes are stalling, and return the task they stall at.
     waitForGlobalStalling = do
       let isStallingVars = map snd $ Map.elems nodeStatusMap
-      liftIO $ atomically $ do
-        globalStalling <- allNodesStalling <$> mapM readTVar isStallingVars
-        check globalStalling
+      liftIO $ atomically $ (globalStallingAt <$> mapM readTVar isStallingVars) >>= maybe retry pure
 
 type TaskRecords a = [TaskRecord a]
 
@@ -624,6 +627,10 @@ runTaskMap config deadline taskMap = do
     cleanupDependencies = buildCleanupDependenciesMap config taskMap
   either Log.throw pure $ validateNodeLocalInputs config taskMap
   nodes <- getJobNodes config
+  let independent = TaskGraph.independentKeys taskGraph
+  case tasksExceedingNodeCpus nodes (`Set.member` independent) (Map.keys taskMap) of
+    []     -> pure ()
+    tooBig -> Log.throwError $ describeTasksExceedingNodeCpus nodes tooBig
   reportBeforeRun config nodes taskMap
   withFileService config nodes $ \fileService -> withWorkerPool nodes $ \workerPool -> do
       let
