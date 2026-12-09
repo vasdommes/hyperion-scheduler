@@ -24,6 +24,7 @@ import Control.Distributed.Process.Async   (Async, AsyncResult (..), async,
                                             asyncLinked, asyncWorker, task,
                                             wait)
 import Control.Distributed.Process.Closure (SerializableDict (..))
+import Control.Distributed.Process         qualified as Process
 import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             Exception, SomeException,
                                             fromException, handle, throwTo)
@@ -86,6 +87,30 @@ asyncLinkedLocalJob :: (Binary a, Typeable a) => Job a -> Job (Async a)
 asyncLinkedLocalJob j = do
   jobEnv <- ask
   lift $ asyncLinked $ task $ runReaderT j jobEnv
+
+-- | Run a Job in a new local process, linked to the caller (it is stopped if
+-- the caller dies), and return at once. If the Job fails,
+-- 'AsyncFailedException' is thrown to the calling thread, as with
+-- 'asyncLinkedLocalJob' followed by 'throwOnAsyncFailed'. Unlike them, nothing
+-- here waits on the new process: 'asyncLinked' does not return until the new
+-- process has started and sent back its worker's id, so each call waits for
+-- the new thread to be scheduled.
+spawnLinkedLocalJob :: Job () -> Job ()
+spawnLinkedLocalJob j = do
+  jobEnv <- ask
+  lift $ do
+    tid <- liftIO myThreadId
+    parent <- Process.getSelfPid
+    _ <- spawnLocal $ do
+      Process.link parent
+      self <- Process.getSelfPid
+      r <- try (runReaderT j jobEnv)
+      case r of
+        Right () -> pure ()
+        Left (e :: SomeException) ->
+          liftIO $ throwTo tid $ AsyncFailedException self $
+            show (AsyncFailed (Process.DiedException (show e)) :: AsyncResult ())
+    pure ()
 
 -- | Thrown to the action of 'runUntil' to stop it.
 data RunUntilStopped = RunUntilStopped
