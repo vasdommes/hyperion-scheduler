@@ -192,8 +192,8 @@ testStatsOverrideKeepsOwnEstimate = do
     stats = statsOf [estRecord "A" 4 (Just (8 * 1024 * 1024)) 4096]
     estimates = taskResourceEstimates $
       estimated stats (estTask "A" ownMemory)
-  expect "measured memory is used" $
-    schedulingEstimate estimates.memory == 8 * 1024 * 1024
+  expect "measured memory is used, at the stats margin (1.25 x)" $
+    schedulingEstimate estimates.memory == 10 * 1024 * 1024
   expect "the task's own memory model is kept" $
     modelEstimate estimates.memory == ownMemory
   expect "measured runtime is used" $
@@ -254,8 +254,8 @@ testApplyStatsIsIdempotent = do
     estimates = (apply $ apply $ shape.estimate noInputs).estimates
   expect "applying statistics twice keeps the task's own memory model" $
     modelEstimate estimates.memory == ownMemory
-  expect "applying statistics twice keeps the measured memory" $
-    schedulingEstimate estimates.memory == 8 * 1024 * 1024
+  expect "applying statistics twice keeps the measured memory (with the margin once)" $
+    schedulingEstimate estimates.memory == 10 * 1024 * 1024
 
 -- | A task whose measured memory dwarfs its own model is reported.
 testUnderestimatedMemoryIsReported :: IO ()
