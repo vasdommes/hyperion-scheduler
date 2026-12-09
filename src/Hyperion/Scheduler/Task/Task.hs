@@ -37,7 +37,7 @@ import Data.Foldable.Extra                 (allM, traverse_)
 import Data.Functor                        (($>), (<&>))
 import Data.Kind                           (Constraint, Type)
 import Data.Map.Strict                     qualified as Map
-import Data.Maybe                          (isJust)
+import Data.Maybe                          (fromMaybe, isJust)
 import Data.Set                            (Set)
 import Data.Set                            qualified as Set
 import Data.Store                          (Store)
@@ -63,6 +63,7 @@ import Hyperion.Scheduler.Task.IsTask      (IsTask (..), Model (..),
                                             TaskShape (..), defaultTaskTag,
                                             defaultTaskTagForType,
                                             estimatesFromModel)
+import Hyperion.Scheduler.Task.TaskLink    (Links (..))
 import Hyperion.Scheduler.Task.TaskLink    (HasTaskChain (..),
                                             TaskChain (TaskNode), TaskLink (..))
 import Hyperion.Scheduler.Task.WrappedTask (wrapTask)
@@ -306,17 +307,6 @@ class ( All Eq (DepKeys k)
   priority :: k -> Int
   priority = const 0
 
-  checkCreated
-    :: (PathResolver r (OutKey k), MonadTaskFiles m)
-    => TaskConfig k -> r -> k -> m Bool
-  -- NB: a 'NoOpTask' has no output files, so the 'allM' check would be
-  -- vacuously True and the task (with its dependency edges!) would always be
-  -- pruned from the graph -- hence the explicit False.
-  checkCreated cfg resolver key = case taskKind @k of
-    NoOpTask _ -> pure False
-    _ ->
-      allM (doesTaskFileExist . resolvePath resolver) $ outKeys cfg key
-
 
 -- | The (key, value) pairs of the given keys, where each value is the key's
 -- 'ValueType'.
@@ -501,6 +491,27 @@ dependencies cfg key = toVariants . tailF $ outAndDependencies cfg key
 outKeys :: forall k . TaskKey k => TaskConfig k -> k -> Set (OutKey k)
 outKeys cfg key = headF $ outAndDependencies cfg key
 
+-- | Whether the key's output files all exist.
+checkCreated
+  :: forall k r m . (TaskKey k, PathResolver r (OutKey k), MonadTaskFiles m)
+  => TaskConfig k -> r -> k -> m Bool
+checkCreated cfg resolver key = checkCreatedPaths (outPaths @k resolver (outKeys cfg key))
+
+-- | The paths whose existence 'checkCreated' checks: the output keys' paths,
+-- or 'Nothing' for a 'NoOpTask'.
+-- NB: a 'NoOpTask' has no output files, so the 'allM' check would be
+-- vacuously True and the task (with its dependency edges!) would always be
+-- pruned from the graph -- hence it is never created.
+outPaths
+  :: forall k r . (TaskKey k, PathResolver r (OutKey k))
+  => r -> Set (OutKey k) -> Maybe [OsPath]
+outPaths resolver outs = case taskKind @k of
+  NoOpTask _ -> Nothing
+  _          -> Just (map (resolvePath resolver) (Set.toList outs))
+
+checkCreatedPaths :: MonadTaskFiles m => Maybe [OsPath] -> m Bool
+checkCreatedPaths = maybe (pure False) (allM doesTaskFileExist)
+
 computeAndWrite
   :: forall r k .
      Dict ( PathResolverForAll r (DepKeys k)
@@ -640,8 +651,16 @@ taskLink
   -> c
   -> TaskLink m k (Variant (DepKeys k)) (Task r k)
 taskLink resolver cfg' = MkTaskLink
-  { dependencies = dependencies @k cfg
-  , checkCreated = checkCreated cfg resolver
+  { links = \key ->
+      -- one evaluation of the key's fetches gives both its outputs and its
+      -- dependencies, which were computed separately before
+      let outsAndDeps = outAndDependencies cfg key
+          paths = outPaths @k resolver (headF outsAndDeps)
+      in MkLinks
+           { checkCreated = checkCreatedPaths paths
+           , prepare      = foldr seq () (fromMaybe [] paths)
+           , dependencies = toVariants (tailF outsAndDeps)
+           }
   , toTask = MkTask resolver cfg
   }
   where

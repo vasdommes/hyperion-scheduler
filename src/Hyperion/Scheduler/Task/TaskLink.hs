@@ -11,8 +11,6 @@
 module Hyperion.Scheduler.Task.TaskLink where
 
 import Bootstrap.Build                     (Variant (..))
-import Control.Monad.State.Strict          (StateT, execStateT, gets, lift,
-                                            modify')
 import Data.Aeson                          (ToJSON (..))
 import Data.Binary                         (Binary)
 import Data.Map.Strict                     (Map)
@@ -24,20 +22,29 @@ import Data.Tree                           (Tree)
 import Data.Tree                           qualified as Tree
 import Data.Typeable                       (Typeable)
 import Data.Void                           (Void)
+import GHC.Conc                            (par)
 import Hyperion.Scheduler.Task.IsTask      (IsTask (..), filesOnlyShape)
 import Hyperion.Scheduler.Task.WrappedTask (WrappedTask, wrapTask)
 
+-- | What a chain needs of one key: whether its task is already done, and the
+-- keys it depends on. One value, so that both can come from one evaluation.
+data Links m d = MkLinks
+  { checkCreated :: m Bool
+  , prepare      :: ()
+    -- ^ Evaluating it does the pure work of 'checkCreated' (e.g. the output
+    -- paths), so that it can be done in parallel, ahead of 'checkCreated'.
+  , dependencies :: Set d
+  }
+
 data TaskLink m k d t = MkTaskLink
-  { dependencies :: k -> Set d
-  , checkCreated :: k -> m Bool
-  , toTask       :: k -> t
+  { links  :: k -> Links m d
+  , toTask :: k -> t
   } deriving (Functor)
 
 emptyTaskLink :: Applicative m => TaskLink m (Variant '[]) Void t
 emptyTaskLink = MkTaskLink
-  { dependencies = const Set.empty
-  , checkCreated = const (pure True)
-  , toTask       = error "absurd"
+  { links  = const MkLinks { checkCreated = pure True, prepare = (), dependencies = Set.empty }
+  , toTask = error "absurd"
   }
 
 data TaskChain m k t where
@@ -71,8 +78,7 @@ instance (Eq k, Ord k, ToJSON k, Typeable k) => IsTask (ListTask k) where
 
 listTaskLink :: (Ord k, Applicative m) => TaskLink m [k] k (ListTask k)
 listTaskLink = MkTaskLink
-  { dependencies = Set.fromList
-  , checkCreated = const (pure False)
+  { links  = \ks -> MkLinks { checkCreated = pure False, prepare = (), dependencies = Set.fromList ks }
   , toTask = MkListTask
   }
 
@@ -86,8 +92,7 @@ pairTaskLink
   :: (Ord k, Ord k', Applicative m)
   => TaskLink m (k, k') (Variant '[k, k']) (ListTask (k, k'))
 pairTaskLink = MkTaskLink
-  { dependencies = \(k, k') -> Set.fromList [VLeft k, VRight (VLeft k')]
-  , checkCreated = const (pure False)
+  { links  = \(k, k') -> MkLinks { checkCreated = pure False, prepare = (), dependencies = Set.fromList [VLeft k, VRight (VLeft k')] }
   , toTask = \key -> MkListTask [key]
   }
 
@@ -109,9 +114,8 @@ instance
 contramapKey :: (k' -> k) -> TaskLink m k d t -> TaskLink m k' d t
 contramapKey f taskLink =
   MkTaskLink
-    { dependencies = taskLink.dependencies . f
-    , checkCreated = taskLink.checkCreated . f
-    , toTask       = taskLink.toTask . f
+    { links  = taskLink.links . f
+    , toTask = taskLink.toTask . f
     }
 
 -- | Turn a TaskChain into a tree of tasks. Don't use this function!
@@ -119,11 +123,12 @@ contramapKey f taskLink =
 toTaskTree :: Monad m => TaskChain m k t -> k -> m (Maybe (Tree t))
 toTaskTree TaskNil _ = error "absurd"
 toTaskTree (TaskNode link chain) key = do
-  created <- link.checkCreated key
+  let l = link.links key
+  created <- l.checkCreated
   if created
     then pure Nothing
     else do
-    deps <- mapM (toTaskTree chain) (Set.toList (link.dependencies key))
+    deps <- mapM (toTaskTree chain) (Set.toList l.dependencies)
     pure $ Just $ Tree.Node (link.toTask key) (catMaybes deps)
 toTaskTree (TaskMerge c1 c2) key = case key of
   VLeft k   -> toTaskTree c1 k
@@ -131,29 +136,96 @@ toTaskTree (TaskMerge c1 c2) key = case key of
 
 -- | Turn a TaskChain into a map from tasks to Sets of dependencies. This is
 -- preferred over toTaskTree for performance reasons.
+--
+-- The map holds every task reachable from the key through tasks that are not
+-- created ('checkCreated'), each with its dependencies that are not created.
+-- It is built one level at a time: for the tasks
+-- found at the last level, their dependencies' tasks (for a 'WrappedTask', its
+-- hash) and lists are made in parallel (with @+RTS -N@), then each dependency
+-- new to the map is prepared in parallel ('prepare': its output paths), and
+-- then, one at a time and in order, checked ('checkCreated') and added. The
+-- map is the same as a depth-first walk's: a task is checked only if it is
+-- not in the map yet, and the map's order is the tasks' order.
 toTaskEdges :: forall m k t . (Monad m, Ord t) => TaskChain m k t -> k -> m (Map t (Set t))
-toTaskEdges chain initialKey = execStateT (go chain initialKey) Map.empty
+toTaskEdges chain initialKey = edgesFrom (visit chain initialKey)
+
+-- | 'toTaskEdges' for each of the keys, one map each, in order. The keys' own
+-- tasks, dependencies and preparations are sparked a few hundred keys ahead,
+-- since each is new to its map (blocks_3d's placeholders are replaced by
+-- thousands of small maps, one a key).
+toTaskEdgesList :: forall m k t . (Monad m, Ord t) => TaskChain m k t -> [k] -> m [Map t (Set t)]
+toTaskEdgesList chain keys = do
+  foldr sparkRoot () (take ahead visits) `seq` pure ()
+  mapM one (zip visits (map Just (drop ahead visits) ++ repeat Nothing))
   where
-    -- (Just task) indicates that the task needs to be done. Nothing indicates
-    -- that it does not.
-    go :: forall k' . TaskChain m k' t -> k' -> StateT (Map t (Set t)) m (Maybe t)
-    go TaskNil _ = error "absurd"
-    go (TaskNode link rest) key = do
-      let task = link.toTask key
-      explored <- gets (Map.member task)
-      if explored
-        then pure (Just task)
-        else do
-          created <- lift $ link.checkCreated key
-          if created
-            -- Task already completed, does not need to be added to the graph
-            then pure Nothing
-            else do
-              -- Explore the dependencies and insert the ones that need to be done
-              maybeDeps <- mapM (go rest) (Set.toList (link.dependencies key))
-              let deps = Set.fromList $ catMaybes maybeDeps
-              modify' (Map.insert task deps)
-              pure $ Just task
-    go (TaskMerge c1 c2) key = case key of
-      VLeft k   -> go c1 k
-      VRight ks -> go c2 ks
+    ahead = 256
+    visits = map (visit chain) keys
+    one (v, next) = do
+      maybe () (`sparkRoot` ()) next `seq` pure ()
+      edgesFrom v
+    sparkRoot v r = (compare v.task v.task `seq` v.prepare `seq` length v.dependencies) `par` r
+
+edgesFrom :: forall m t . (Monad m, Ord t) => Visit m t -> m (Map t (Set t))
+edgesFrom root = do
+  created <- root.checkCreated
+  if created
+    then pure Map.empty
+    else levels (Map.singleton root.task Set.empty) [root]
+  where
+    levels :: Map t (Set t) -> [Visit m t] -> m (Map t (Set t))
+    levels taskMap [] = pure taskMap
+    levels taskMap frontier = do
+      -- the frontier's dependencies and their tasks, in parallel
+      let children = map (.dependencies) frontier
+      inParallel [ length cs `seq` foldr (\c r -> compare c.task c.task `seq` r) () cs | cs <- children ] `seq` pure ()
+      -- the dependencies not in the map, each once, in order
+      let candidates = distinctNew taskMap (concat children)
+      inParallel [ c.prepare | c <- candidates ] `seq` pure ()
+      createdFlags <- mapM (.checkCreated) candidates
+      let new = [ c | (c, False) <- zip candidates createdFlags ]
+          withNew = foldl' (\acc c -> Map.insert c.task Set.empty acc) taskMap new
+          linked = foldl' (\acc (v, cs) -> Map.insert v.task (Set.fromList [ c.task | c <- cs, Map.member c.task withNew ]) acc)
+                     withNew (zip frontier children)
+      levels linked new
+    distinctNew taskMap = go Set.empty
+      where
+        go _ [] = []
+        go seen (c : cs)
+          | Map.member c.task taskMap || Set.member c.task seen = go seen cs
+          | otherwise = c : go (Set.insert c.task seen) cs
+
+-- | Evaluate the values in parallel (in chunks, with @+RTS -N@) and wait for
+-- all of them. Idle capabilities take the oldest sparks, the first chunks, so
+-- this thread works from the last chunk back: otherwise both start at the
+-- front and most sparks fizzle.
+inParallel :: [()] -> ()
+inParallel xs = foldr par () chunks `seq` foldl' (flip seq) () (reverse chunks)
+  where
+    chunks = map (foldr seq ()) (chunksOf 32 xs)
+    chunksOf n ys = case splitAt n ys of
+      ([], _)    -> []
+      (c, rest) -> c : chunksOf n rest
+
+-- | A key of a chain, resolved lazily: its task, whether it is created, its
+-- dependencies, and the pure work 'checkCreated' needs, as a value to evaluate
+-- ahead of it. Each field is evaluated at most once.
+data Visit m t = MkVisit
+  { task         :: t
+  , checkCreated :: m Bool
+  , prepare      :: ()
+  , dependencies :: [Visit m t]
+  }
+
+visit :: TaskChain m k t -> k -> Visit m t
+visit TaskNil _ = error "absurd"
+visit (TaskNode link rest) key = MkVisit
+  { task         = link.toTask key
+  , checkCreated = l.checkCreated
+  , prepare      = l.prepare
+  , dependencies = map (visit rest) (Set.toList l.dependencies)
+  }
+  where
+    l = link.links key
+visit (TaskMerge c1 c2) key = case key of
+  VLeft k   -> visit c1 k
+  VRight ks -> visit c2 ks

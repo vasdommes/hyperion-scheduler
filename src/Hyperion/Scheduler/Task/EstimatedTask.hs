@@ -12,6 +12,7 @@ module Hyperion.Scheduler.Task.EstimatedTask
   , taskEstimation
   , PreparedStats
   , prepareStats
+  , forcePreparedStats
   , estimateTask
   , applyStats
   , taskInputs
@@ -30,6 +31,7 @@ import Data.Maybe                     (fromMaybe)
 import Data.Set                       (Set)
 import Data.Set                       qualified as Set
 import Data.Time.Clock                (NominalDiffTime)
+import GHC.Conc                       (par)
 import Debug.Trace                    qualified as Debug
 import Hyperion.Scheduler.StatKey     (EncodedSummary, FileStatKey,
                                        SizedTaskFile (..), StatKey,
@@ -143,26 +145,45 @@ data PreparedStats = MkPreparedStats
 
 -- | Prepare statistics for tasks of the given shapes. The model of a key is
 -- taken from the first shape with that key: equal keys have equal models.
+--
+-- The maps are built over every shape and output file (196,239 shapes and
+-- 826k files for an O(2) bootstrap problem at nmax = 14), which one thread
+-- took ~40 s to do. They are built in parallel: one map per chunk of
+-- shapes, sparked, then joined left-biased in order, so each key keeps its
+-- first shape's value, as from one list.
 prepareStats :: TaskAndFileStats -> [TaskShape] -> PreparedStats
 prepareStats stats shapes = MkPreparedStats
   { stats      = stats
-  , closeTasks = firstByKey
+  , closeTasks = firstByKey (map taskEntries chunks)
+  , closeFiles = firstByKey (map fileEntries chunks)
+  }
+  where
+    chunks = chunksOf 4096 shapes
+    taskEntries part =
       [ (key, closeObservations model (lookupTaskStats key stats))
-      | shape <- shapes
+      | shape <- part
       , Just key <- [shape.statKey]
       , Just model <- [shape.model]
       ]
-  , closeFiles = firstByKey
+    fileEntries part =
       [ (key, closeObservations model (lookupFileStats key stats))
-      | shape <- shapes
+      | shape <- part
       , file <- Set.toList shape.outputFiles
       , Just key <- [file.fileStatKey]
       , Just model <- [Map.lookup file.path shape.outputModels]
       ]
-  }
-  where
-    firstByKey :: Ord k => [(k, v)] -> Map k v
-    firstByKey = Map.fromListWith (\_ first -> first)
+    firstByKey :: Ord k => [[(k, v)]] -> Map k v
+    firstByKey parts =
+      foldr par () maps `seq` foldl' (flip seq) () (reverse maps) `seq` Map.unions maps
+      where maps = map (Map.fromListWith (\_ first -> first)) parts
+    chunksOf n xs = case splitAt n xs of
+      ([], _)    -> []
+      (c, rest) -> c : chunksOf n rest
+
+-- | Build the prepared maps (in parallel, see 'prepareStats'), so that the
+-- estimations made next don't all wait on the first one to build them.
+forcePreparedStats :: PreparedStats -> ()
+forcePreparedStats p = p.closeTasks `par` (Map.size p.closeFiles `seq` Map.size p.closeTasks `seq` ())
 
 -- | The observations recorded with summaries close to the given one, each with
 -- the model's figure at its own summary. The recorded summaries are decoded and
@@ -269,3 +290,4 @@ applyStats prepared shape estimation = estimation
     scaled :: Integral a => Double -> Estimate a -> Estimate a
     scaled factor e = correctWithStats factor corrected e
       where corrected = ceiling (factor * fromIntegral (modelEstimate e))
+
