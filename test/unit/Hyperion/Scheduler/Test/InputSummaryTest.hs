@@ -294,12 +294,13 @@ testCorrectionRules = do
     close = sumEstimation 60 90
     far   = sumEstimation 500 500
     near a b = abs (a - b) <= 1e-9 * abs b
-  expect "the same inputs use the measured memory" $
-    exact.estimates.memory == MeasuredFromStats 300 200
+  -- Memory from statistics is scheduled at 'statsMemoryMargin' (1.25) x.
+  expect "the same inputs use the measured memory, with the margin" $
+    exact.estimates.memory == MeasuredFromStats 375 200
   expect "the same inputs use the measured output size" $
     outputSize exact == [MeasuredFromStats 102 51]
-  expect "close inputs correct the memory model by the largest ratio" $
-    close.estimates.memory == CorrectedByStats 1.5 450 300
+  expect "close inputs correct the memory model by the largest ratio, with the margin" $
+    close.estimates.memory == CorrectedByStats 1.875 563 300
   expect "close inputs correct the runtime model by the mean ratio" $
     near (realToFrac (schedulingEstimate close.estimates.runtime 1) :: Double)
          (realToFrac (2 * modelEstimate close.estimates.runtime 1))
@@ -386,7 +387,7 @@ testRecordedSummariesShared = do
       | (shape, a) <- zip shapes [75, 80] ]
   expect "both tasks are corrected by the recorded statistics" $
     map (.estimates.memory) estimations
-      == [CorrectedByStats 1.5 450 300, CorrectedByStats 1.5 480 320]
+      == [CorrectedByStats 1.875 563 300, CorrectedByStats 1.875 600 320]
   evaluations <- readIORef modelEvaluations
   -- One for each task's own summary, one for the recorded summary.
   expect "the model is evaluated once at the recorded summary" $

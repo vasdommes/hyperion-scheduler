@@ -217,9 +217,9 @@ applyStats prepared shape estimation = estimation
       pure (closeTo summary)
     memory
       | Just measured <- exact >>= maxMemory =
-          overrideWithMeasured measured own.memory
+          overrideWithMeasured (ceiling (statsMemoryMargin * fromIntegral measured)) own.memory
       | Just factor <- memoryCorrection (closeModels (.memory)) =
-          scaled factor own.memory
+          scaled (factor * statsMemoryMargin) own.memory
       | otherwise = own.memory
     runtime
       | Just measured <- exact >>= approxRuntime Nothing =
@@ -269,3 +269,15 @@ applyStats prepared shape estimation = estimation
     scaled :: Integral a => Double -> Estimate a -> Estimate a
     scaled factor e = correctWithStats factor corrected e
       where corrected = ceiling (factor * fromIntegral (modelEstimate e))
+
+-- | Memory taken from statistics is scheduled at this multiple of what they
+-- give: a measured peak ('MeasuredFromStats') or a correction from close
+-- observations ('CorrectedByStats'). A task's peak varies from run to run:
+-- with the statistics of one run and no margin, 3-40% of a type's tasks used
+-- more than reserved in the next (reserved/used down to 0.79), and two
+-- runs' peaks per key were within 0.86-1.15x of each other (1st to
+-- 99th percentile), measured on 3d bootstrap block generation. Without a
+-- margin the nodes are packed to the byte of earlier peaks. Tasks with no statistics
+-- keep their own model, which carries its own margin.
+statsMemoryMargin :: Double
+statsMemoryMargin = 1.25
