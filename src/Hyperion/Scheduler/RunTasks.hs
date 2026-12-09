@@ -65,6 +65,7 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      registerFilesOnNode,
                                                      reserveFilesOnNode,
                                                      withFileService)
+import Hyperion.Scheduler.RemoteUtil                (spawnLinkedLocalJob)
 import Hyperion.Scheduler.RemoteUtil                (AsyncFailedException (..),
                                                      asyncLinkedLocalJob,
                                                      getJobNodes, runUntil,
@@ -328,9 +329,9 @@ runNodeLoop
     runRemoteTasks allocation = do
       let
         allocList = Map.toList allocation
-        spawnTask alloc = do
-          asyncTaskHandle <- asyncLinkedLocalJob $ remoteRunAndUpdateNodeStatus alloc
-          lift $ throwOnAsyncFailed asyncTaskHandle
+        -- Without waiting for the task's process to start; a failure is
+        -- thrown to this node loop, as before.
+        spawnTask alloc = spawnLinkedLocalJob $ remoteRunAndUpdateNodeStatus alloc
 
       -- Add all the tasks to NodeStatus
       liftIO $ Shared.withWrite_ nodeStatusVar $
