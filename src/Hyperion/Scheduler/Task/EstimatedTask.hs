@@ -20,6 +20,7 @@ module Hyperion.Scheduler.Task.EstimatedTask
   , taskMemoryEstimate
   , taskRuntimeEstimate
   , taskMemoryCapped
+  , withMemoryEstimate
   ) where
 
 import Data.Aeson                     (ToJSON (..))
@@ -281,3 +282,22 @@ applyStats prepared shape estimation = estimation
 -- keep their own model, which carries its own margin.
 statsMemoryMargin :: Double
 statsMemoryMargin = 1.25
+
+-- | The task with another memory estimate. Nothing else changes: its input and
+-- output files and their sizes, its runtime estimate, its summaries. Equality
+-- and order are the task's own, so the result stands for the same task
+-- everywhere (in the task graph and the priority queue).
+withMemoryEstimate :: Estimate MemorySize -> EstimatedTask a -> EstimatedTask a
+withMemoryEstimate mem t = MkEstimatedTask
+  { task       = t.task
+  , shape      = t.shape
+  , estimation = MkTaskEstimation
+      { inputs          = e.inputs
+      , outputs         = e.outputs
+      , estimates       = MkResourceEstimates { memory = mem, runtime = e.estimates.runtime }
+      , inputSummary    = e.inputSummary
+      , producerSummary = e.producerSummary
+      }
+  }
+  where
+    e = t.estimation

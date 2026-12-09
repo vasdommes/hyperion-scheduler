@@ -98,6 +98,7 @@ import Hyperion.Scheduler.Stats                     (TaskRecord (..),
 import Hyperion.Scheduler.Task                      (EstimatedTask,
                                                      EstimatedTaskMap,
                                                      IsTask (..), RunStage (..),
+                                                     ResourceEstimates (..),
                                                      TaskEstimation (..),
                                                      TaskMap, TaskShape (..),
                                                      estimatedTasks,
@@ -106,8 +107,11 @@ import Hyperion.Scheduler.Task                      (EstimatedTask,
                                                      taskInputPaths, taskInputs,
                                                      taskMemoryCapped,
                                                      taskOutputPaths,
-                                                     taskOutputs, taskStatKey,
-                                                     validateNodeLocalInputs)
+                                                     taskOutputs,
+                                                     taskResourceEstimates,
+                                                     taskStatKey,
+                                                     validateNodeLocalInputs,
+                                                     withMemoryEstimate)
 import Hyperion.Scheduler.TaskGraph                 (TaskGraph)
 import Hyperion.Scheduler.TaskGraph                 qualified as TaskGraph
 import Hyperion.Scheduler.TPrioQueue                (TPrioQueue)
@@ -486,17 +490,19 @@ cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
 monitorProgressAndDeps
   :: IsTask a
   => Config
-  -> TPrioQueue TaskPriority a
+  -> TPrioQueue TaskPriority (EstimatedTask a)
   -> TChangeNotifier
   -> Lock
-  -> ConcurrentQueue a
-  -> TaskGraph a
+  -> ConcurrentQueue (EstimatedTask a)
+  -> TaskGraph (EstimatedTask a)
   -> CleanupDependenciesMap
   -> CleanupQueue
-  -> Map Node (Shared IO NodeStatus, TVar (IsNodeStalling a))
+  -> (EstimatedTask a -> Process (EstimatedTask a))
+  -- ^ Applied to each task when it becomes ready, before it is enqueued ('readyMemory').
+  -> Map Node (Shared IO NodeStatus, TVar (IsNodeStalling (EstimatedTask a)))
   -> ProgressMap
   -> Job ()
-monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue nodeStatusMap initProgressMap = do
+monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue onReady nodeStatusMap initProgressMap = do
   Log.info "Building" (catMaybes (Map.keys initProgressMap))
   report initProgressMap
   start <- liftIO getCurrentTime
@@ -543,7 +549,8 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
             filesToCleanup = taskFilesToCleanup config finishedTask
             (cleanupDepCounts', pathsToCleanup) = runWriter $
               decrementCleanupCounts filesToCleanup cleanupDepCounts
-          withLock taskQueueLock $ mapM_ (TPrioQueue.write taskQueue) newTasks
+          ready <- lift $ mapM onReady newTasks
+          withLock taskQueueLock $ mapM_ (TPrioQueue.write taskQueue) ready
           writeListQueue cleanupQueue $ map Just pathsToCleanup
           notifyChangeM taskQueueNotifier
           lastReportTime' <- reportIfAfterInterval lastReportTime progressMap'
@@ -725,6 +732,7 @@ runTaskMap config deadline taskMap = do
         taskGraph
         cleanupDependencies
         cleanupQueue
+        (readyMemory fileSizeMapVar)
         nodeStatusMap
         (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
       -- NB: we use cancelWait instead of e.g. cancelKill to ensure that nodeLoop task will finish with AsyncCancelled.
@@ -752,6 +760,31 @@ taskFilesToCleanup
   -> a
   -> Set VirtualFilePath
 taskFilesToCleanup config task = Set.filter (isNodeLocal config) $ taskInputPaths task <> taskOutputPaths task
+
+-- | When a task becomes ready, its memory estimate is computed again by its own
+-- model at its inputs' measured sizes, which are all known by then:
+-- 'fileSizeMapVar' takes each output's size before its task is reported
+-- finished. The task map is estimated once, before anything runs, at its
+-- inputs' estimated sizes, which descend through the graph from estimated
+-- outputs and can be far off: in a 3d bootstrap SDP generation, a
+-- part with 23 MB of inputs was planned at 4.7 GB of them and reserved 108 GB
+-- (it used 0.55 GB), and parts at the head of the queue reserved ~25 GB each
+-- where they used ~5.5 GB, filling every node's memory with eight of them and
+-- holding every smaller ready task behind them for two windows of ~3 minutes.
+--
+-- Only an estimate that is the task's own model ('EstimatedByTask') is
+-- replaced; one from statistics stays. File sizes and the runtime estimate
+-- stay as they were. The new estimate is only as good as the task's model at
+-- its real inputs.
+readyMemory
+  :: IsTask a => Shared IO FileSizeMap -> EstimatedTask a -> Process (EstimatedTask a)
+readyMemory fileSizeMapVar t = case (taskResourceEstimates t).memory of
+  EstimatedByTask _ -> do
+    sizes <- liftIO $ Shared.withRead fileSizeMapVar $ flip Map.restrictKeys (taskInputPaths t)
+    let now = (estimationWithInputSizes sizes t).estimates.memory
+    _ <- liftIO $ evaluate (schedulingEstimate now)
+    pure (withMemoryEstimate now t)
+  _ -> pure t
 
 -- File path -> Number of tasks having this file as input or output
 -- When this number goes to zero, we can delete this file
