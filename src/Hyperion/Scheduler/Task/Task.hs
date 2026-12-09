@@ -66,7 +66,8 @@ import Hyperion.Scheduler.Task.IsTask      (IsTask (..), Model (..),
                                             estimatesFromModel)
 import Hyperion.Scheduler.Task.TaskLink    (HasTaskChain (..),
                                             TaskChain (TaskNode), TaskLink (..))
-import Hyperion.Scheduler.Task.WrappedTask (WrappedTask, wrapTaskWithHash)
+import Hyperion.Scheduler.Task.WrappedTask (WrappedTask,
+                                            wrapTaskWithResolverHash)
 import Hyperion.Scheduler.TaskFiles        (MonadTaskFiles, doesTaskFileExist)
 import Hyperion.Scheduler.Types            (Estimate (..), NumCPUs)
 import Hyperion.Util.EncodeFile            (decodeStoreFile,
@@ -671,11 +672,16 @@ instance {-# OVERLAPPABLE #-}
 -- (in a walk's bound, its storage strategy holds every OPE-matrix key) at each
 -- visit was a third of the time an n14 task map took to build
 -- (bootstrap-compute #1344).
+--
+-- The same hash goes with each task as its
+-- 'Hyperion.Scheduler.Task.WrappedTask.resolverHash', so that its record is
+-- written without encoding the resolver again.
 wrapTaskOf
   :: forall r k . (IsTask (Task r k), Binary r, Binary (TaskConfig k), Binary k)
   => r -> Task r k -> WrappedTask
 wrapTaskOf resolver = \t ->
-  wrapTaskWithHash (hashBase64SafeByteString (typeRepFingerprint (typeOf t), resolverHash, encode t.config, encode t.key)) t
+  wrapTaskWithResolverHash resolverHash
+    (hashBase64SafeByteString (typeRepFingerprint (typeOf t), resolverHash, encode t.config, encode t.key)) t
   where
     resolverHash = hashBase64SafeByteString (encode resolver)
 

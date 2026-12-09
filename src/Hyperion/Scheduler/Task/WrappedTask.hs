@@ -31,6 +31,13 @@ data WrappedTask = forall a . IsTask a => MkWrappedTask
   -- Computed once here: building it traverses the dependencies and projects
   -- the stat key.
   , shape :: TaskShape
+  -- | A hash of the task's resolver, when the task was wrapped with others that
+  -- share it ('Hyperion.Scheduler.Task.Task.wrapTaskOf'): one thunk for all of
+  -- them, so it is computed once. Tasks of one type with the same hash have the
+  -- same resolver, which lets 'Hyperion.Scheduler.Stats.writeTaskRecords'
+  -- encode each distinct resolver once without encoding every task's. 'Nothing'
+  -- when not known.
+  , resolverHash :: Maybe ByteString
   }
 
 instance Eq WrappedTask where
@@ -79,7 +86,18 @@ wrapTask t = wrapTaskWithHash (hashBase64SafeByteString (typeRepFingerprint (typ
 -- chain's tasks share once, not once per task).
 wrapTaskWithHash :: IsTask a => ByteString -> a -> WrappedTask
 wrapTaskWithHash h t = MkWrappedTask
-  { task  = t
-  , hash  = h
-  , shape = taskShape t
+  { task         = t
+  , hash         = h
+  , shape        = taskShape t
+  , resolverHash = Nothing
+  }
+
+-- | 'wrapTaskWithHash' for a task whose resolver has the given hash (see
+-- 'resolverHash'), which must be a function of the resolver alone.
+wrapTaskWithResolverHash :: IsTask a => ByteString -> ByteString -> a -> WrappedTask
+wrapTaskWithResolverHash rh h t = MkWrappedTask
+  { task         = t
+  , hash         = h
+  , shape        = taskShape t
+  , resolverHash = Just rh
   }

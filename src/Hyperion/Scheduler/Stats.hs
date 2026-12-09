@@ -1,10 +1,12 @@
 {-# LANGUAGE AllowAmbiguousTypes   #-}
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DefaultSignatures     #-}
 {-# LANGUAGE DeriveAnyClass        #-}
 {-# LANGUAGE DerivingStrategies    #-}
 {-# LANGUAGE DerivingVia           #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -15,6 +17,7 @@
 module Hyperion.Scheduler.Stats
   ( TaskAndFileStats (..)
   , TaskRecord (..)
+  , RecordTask (..)
   , ScheduledEstimates (..)
   , TaskStats (..)
   , TaskResourceMap
@@ -38,6 +41,9 @@ module Hyperion.Scheduler.Stats
   , lookupFileStats
   , readTaskStats
   , readTaskRecords
+  , writeTaskRecords
+  , resolversFileFor
+  , compactTaskRecordsFile
   , writeTaskStats
   , StatsFiles (..)
   , noStats
@@ -51,15 +57,21 @@ module Hyperion.Scheduler.Stats
   ) where
 
 import Control.DeepSeq                (NFData, deepseq)
+import Control.Monad                  ((<=<))
 import Control.Monad.Catch            (Handler (..), catches)
 import Control.Monad.IO.Class         (MonadIO, liftIO)
 import Data.Aeson                     (AesonException, FromJSON, ToJSON)
 import Data.Aeson                     qualified as Aeson
+import Data.Aeson.KeyMap              qualified as KeyMap
+import Data.Aeson.Types               qualified as Aeson
 import Data.Binary                    (Binary)
+import Data.Binary                    qualified as Binary
+import Data.BinaryHash                (hashBase64SafeByteString)
+import Data.ByteString                (ByteString)
 import Data.ByteString                qualified as B
 import Data.Containers.ListUtils      (nubOrd)
 import Data.Foldable                  (fold)
-import Data.List                      (sort)
+import Data.List                      (sort, stripPrefix)
 import Data.List.Extra                (maximumOn, minimumOn)
 import Data.List.NonEmpty             (NonEmpty (..), nonEmpty)
 import Data.List.NonEmpty             qualified as NonEmpty
@@ -69,13 +81,17 @@ import Data.Map.Strict                qualified as Map
 import Data.Maybe                     (fromMaybe, mapMaybe)
 import Data.Set                       (Set)
 import Data.Set                       qualified as Set
+import Data.Text                      (Text)
+import Data.Text.Encoding             qualified as Text
 import Data.Time                      (UTCTime)
 import Data.Time.Clock                (NominalDiffTime)
 import Data.Time.Format               (defaultTimeLocale, formatTime)
+import Data.Typeable                  (typeOf, typeRepFingerprint)
 import GHC.Generics                   (Generic, Generically (..))
 import Hyperion.Log                   qualified as Log
-import Hyperion.OsPath                (OsPath, (<.>), (</>))
-import Hyperion.OsString              (fromString)
+import Hyperion.OsPath                (OsPath, takeDirectory, takeFileName,
+                                       (<.>), (</>))
+import Hyperion.OsString              (fromString, toString)
 import Hyperion.Scheduler.FilePath    (VirtualFilePath)
 import Hyperion.Scheduler.StatKey     (EncodedSummary, FileStatKey,
                                        IsFileStatKey (..), IsStatKey (..),
@@ -84,6 +100,7 @@ import Hyperion.Scheduler.StatKey     (EncodedSummary, FileStatKey,
                                        decodeSummary, unitSummary)
 import Hyperion.Scheduler.Task.IsTask (ResourceEstimates (..),
                                        TaskEstimation (..))
+import Hyperion.Scheduler.Task.WrappedTask (WrappedTask (..))
 import Hyperion.Scheduler.Types       (Estimate, FileSize (..), MemorySize (..),
                                        Node, NumCPUs)
 import Hyperion.Util.EncodeFile       (encodeJsonFileAtomic)
@@ -91,7 +108,7 @@ import Hyperion.Util.ToPath           (hashBasePath)
 import Prelude                        hiding (readFile, (^))
 import Prelude qualified
 import System.Directory.OsPath        (canonicalizePath, doesDirectoryExist,
-                                       listDirectory)
+                                       doesFileExist, listDirectory)
 import System.File.OsPath             (readFile)
 
 (^) :: Num a => a -> Int -> a
@@ -546,25 +563,174 @@ eitherReadFileStrict file = do
     , Handler (pure . Left . show @AesonException)
     ]
 
--- | Read back records written by 'Hyperion.Scheduler.RunTasks.runTasks',
--- skipping (with a warning) any file that does not parse.
+-- | Read back records written by 'writeTaskRecords' (or records files
+-- without a resolvers file beside them, as written before), skipping (with a warning) any file that does not parse.
 --
 -- Read them as @'TaskRecord' 'Aeson.Value'@ unless the task type is known and
 -- has a 'FromJSON' instance: a
 -- 'Hyperion.Scheduler.Task.WrappedTask.WrappedTask' cannot have one, so the
 -- task itself usually stays uninterpreted. Everything
 -- an estimate can be judged by -- the stat key, the estimates, the
--- measurements -- comes back typed regardless.
+-- measurements -- comes back typed regardless. Each task's resolver comes back
+-- in full, as it was before it was written once (see 'writeTaskRecords').
 readTaskRecords :: (MonadIO m, FromJSON a) => [OsPath] -> m [TaskRecord a]
 readTaskRecords files = concat <$> mapM readOne files
   where
     readOne file = do
-      records <- liftIO $ eitherReadFileStrict file
+      records <- liftIO $ eitherReadTaskRecords file
       case records of
         Left e -> do
           Log.warn "Couldn't parse task records file" (file, e)
           pure []
         Right r -> pure r
+
+-- | One records file. With a resolvers file beside it (see
+-- 'resolversFileFor'), each task's @resolver@ that is a reference (a JSON
+-- string, which is what 'writeTaskRecords' makes of every resolver) is
+-- replaced by what it refers to; without one, the records are read as they
+-- are.
+eitherReadTaskRecords :: FromJSON a => OsPath -> IO (Either String [TaskRecord a])
+eitherReadTaskRecords file = do
+  let resolversFile = resolversFileFor file
+  shared <- doesFileExist resolversFile
+  if not shared
+    then eitherReadFileStrict file
+    else do
+      resolvers <- eitherReadFileStrict resolversFile
+      values <- eitherReadFileStrict file
+      pure $ do
+        table <- resolvers
+        vs <- values
+        traverse (Aeson.parseEither Aeson.parseJSON <=< expandResolver table) vs
+
+-- | The file that holds the resolvers of a records file's tasks once (see
+-- 'writeTaskRecords'): @task_resolvers_<rest>@ beside @task_records_<rest>@,
+-- or @resolvers_<name>@ beside a file with another name. Never a name that
+-- starts with @task_records@, so a glob for the records files does not
+-- match it.
+resolversFileFor :: OsPath -> OsPath
+resolversFileFor recordsFile = takeDirectory recordsFile </> fromString name
+  where
+    recordsName = toString (takeFileName recordsFile)
+    name = case stripPrefix "task_records" recordsName of
+      Just rest -> "task_resolvers" <> rest
+      Nothing   -> "resolvers_" <> recordsName
+
+-- | Write task records to the given file as a JSON list, one object per
+-- record, with each task's @resolver@ (a field of every
+-- 'Hyperion.Scheduler.Task.Task.Task') replaced by a hash of its JSON, and
+-- each distinct resolver written once, keyed by that hash, to
+-- 'resolversFileFor' the file. Records keep every other field as they were,
+-- so a reader that does not look at the resolver reads them as before;
+-- 'readTaskRecords' puts the resolvers back. In a 3d bootstrap block
+-- generation, one resolver (a ~54 KB table) was repeated in each of 6,118
+-- records, 96% of a 328 MB file. A task without a @resolver@ field is
+-- written as it is.
+--
+-- The resolvers are found in a first pass that keeps only their hashes and
+-- one copy of each, so the records are never all held as JSON at once.
+--
+-- A task whose 'resolverKey' was seen before is not encoded in the first pass:
+-- its resolver's hash is the one found then (for an O(2) bootstrap problem at
+-- nmax = 14, encoding and hashing one 174 KB resolver for each of 61,065
+-- tasks took 3 min 53 s, with the job's nodes idle). The files are the same.
+writeTaskRecords :: (MonadIO m, RecordTask a) => OsPath -> [TaskRecord a] -> m ()
+writeTaskRecords file records = do
+  encodeJsonFileAtomic (resolversFileFor file) table
+  encodeJsonFileAtomic file $
+    zipWith (\ref record -> withResolverRef ref (Aeson.toJSON record)) refs records
+  where
+    (table, refs) = shareResolvers (map (.task) records)
+
+-- | A task that 'writeTaskRecords' can write.
+class ToJSON a => RecordTask a where
+  -- | A cheap stand-in for the task's resolver: two tasks with the same key
+  -- have resolvers with the same JSON. 'Nothing' if not known; such a task's
+  -- resolver is found from its JSON.
+  resolverKey :: a -> Maybe ByteString
+  resolverKey _ = Nothing
+
+instance RecordTask Aeson.Value
+
+-- | The task's type and its 'WrappedTask' resolver hash, a hash of the
+-- resolver's 'Binary' encoding: within a type, the same encoding is the same
+-- resolver, and so the same JSON.
+instance RecordTask WrappedTask where
+  resolverKey (MkWrappedTask { task = t, resolverHash = rh }) =
+    (B.toStrict (Binary.encode (typeRepFingerprint (typeOf t))) <>) <$> rh
+
+-- | Rewrite a records file that has its tasks' resolvers in full in place,
+-- with each distinct resolver once in a file beside it (see
+-- 'writeTaskRecords'), and say whether it did. A file that has a resolvers
+-- file already is left as it is. Throws if the file cannot be read, and then
+-- writes nothing. The resolvers file is written first, and 'readTaskRecords'
+-- reads full resolvers next to it as they are, so the file reads the same at
+-- every step.
+compactTaskRecordsFile :: MonadIO m => OsPath -> m Bool
+compactTaskRecordsFile file = liftIO $ do
+  compacted <- doesFileExist (resolversFileFor file)
+  if compacted
+    then pure False
+    else eitherReadTaskRecords @Aeson.Value file >>= \case
+      Left e -> ioError $ userError $
+        "compactTaskRecordsFile: cannot read " <> show file <> ": " <> e
+      Right records -> True <$ writeTaskRecords file records
+
+-- | The distinct resolvers of the given tasks (as JSON), by hash, and each
+-- task's hash ('Nothing' for a task without a resolver).
+--
+-- A task whose 'resolverKey' was seen before gets the reference found then,
+-- without being encoded.
+shareResolvers :: RecordTask a => [a] -> (Map Text Aeson.Value, [Maybe Text])
+shareResolvers tasks = (table, reverse refs)
+  where
+    (table, refs, _) = foldl' step (Map.empty, [], Map.empty) tasks
+    step (!m, acc, !seen) t = case resolverKey t of
+      Just k | Just ref <- Map.lookup k seen -> (m, ref : acc, seen)
+      key ->
+        let (m', ref) = case resolverOf (Aeson.toJSON t) of
+              Nothing -> (m, Nothing)
+              Just r  ->
+                let h = resolverHash r
+                in h `seq` (Map.insertWith (\_new old -> old) h r m, Just h)
+        in m' `seq` (m', ref : acc, maybe seen (\k -> Map.insert k ref seen) key)
+    resolverOf (Aeson.Object o) = KeyMap.lookup "resolver" o
+    resolverOf _                = Nothing
+
+-- | A resolver's reference: the hash of its JSON encoding.
+resolverHash :: Aeson.Value -> Text
+resolverHash = Text.decodeUtf8 . hashBase64SafeByteString . Aeson.encode
+
+-- | A record (as JSON) with its task's resolver replaced by the given
+-- reference.
+withResolverRef :: Maybe Text -> Aeson.Value -> Aeson.Value
+withResolverRef Nothing v = v
+withResolverRef (Just ref) v = overTask (KeyMap.insert "resolver" (Aeson.String ref)) v
+
+-- | The inverse of 'withResolverRef': a record (as JSON) whose task's resolver
+-- is a reference, with the resolver it refers to.
+expandResolver :: Map Text Aeson.Value -> Aeson.Value -> Either String Aeson.Value
+expandResolver table v@(Aeson.Object record) =
+  case KeyMap.lookup "task" record of
+    Just (Aeson.Object task) -> case KeyMap.lookup "resolver" task of
+      Nothing -> Right v
+      Just (Aeson.String ref) -> case Map.lookup ref table of
+        Just resolver -> Right (overTask (KeyMap.insert "resolver" resolver) v)
+        Nothing -> Left ("no resolver " <> show ref <> " in the resolvers file")
+      -- A resolver in full: the records file was written before its
+      -- resolvers file (see 'compactTaskRecordsFile').
+      Just _ -> Right v
+    _ -> Right v
+expandResolver _ v = Right v
+
+-- | Change a record's task (as JSON), if it is an object.
+overTask :: (Aeson.Object -> Aeson.Object) -> Aeson.Value -> Aeson.Value
+overTask f (Aeson.Object record) = Aeson.Object $
+  maybe record (\task -> KeyMap.insert "task" (g task) record) (KeyMap.lookup "task" record)
+  where
+    g (Aeson.Object task) = Aeson.Object (f task)
+    g other               = other
+overTask _ v = v
 
 -- TODO: rename to readTaskAndFileStats?
 readTaskStats :: MonadIO m => [OsPath] -> m TaskAndFileStats
@@ -624,7 +790,9 @@ data RunStatsFiles = MkRunStatsFiles
   }
 
 -- | A naming convention for 'RunStatsFiles': @task_records_<hash>_<time>.json@
--- and @task_stats_<hash>_<time>.json@ in the given directory. The hash is of
+-- (with its tasks' resolvers in @task_resolvers_<hash>_<time>.json@, see
+-- 'writeTaskRecords') and @task_stats_<hash>_<time>.json@ in the given
+-- directory. The hash is of
 -- @name@ and the time is the given one, so that a later run of the same @name@
 -- does not overwrite the files.
 timestampedRunStatsFiles :: Binary a => OsPath -> a -> UTCTime -> RunStatsFiles
@@ -639,7 +807,7 @@ timestampedRunStatsFiles dir name time = MkRunStatsFiles
 -- | Write a run's task records and statistics, and add the statistics to the
 -- given ones. A run with no records writes nothing.
 writeRunStats
-  :: (MonadIO m, ToJSON a)
+  :: (MonadIO m, RecordTask a)
   => RunStatsFiles -> StatsFiles -> [TaskRecord a] -> m StatsFiles
 writeRunStats runFiles old records
   | null records = do
@@ -647,7 +815,7 @@ writeRunStats runFiles old records
       pure old
   | otherwise = do
       Log.info "Writing task records to file" runFiles.recordsFile
-      encodeJsonFileAtomic runFiles.recordsFile records
+      writeTaskRecords runFiles.recordsFile records
       writeTaskStats runFiles.statsFile newStats
       pure MkStatsFiles
         { stats = newStats <> old.stats
