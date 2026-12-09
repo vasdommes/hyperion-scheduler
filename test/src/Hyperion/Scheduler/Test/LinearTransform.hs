@@ -63,6 +63,11 @@ class (ToJSON a, Ord a, Show a, Binary a, Typeable a) => LinearTransformContext 
   layerMatrixDims :: Int -> a -> (Int, Int)
   -- | How long each multiply task sleeps, in microseconds.
   multiplyDelay :: a -> Int
+  -- | The fewest threads a multiply task may run on (default 1). Above the
+  -- node's CPUs it makes a task that no node can ever start, to test that
+  -- the run fails at once.
+  multiplyMinThreads :: a -> Int
+  multiplyMinThreads _ = 1
 
 layerInputVectorLength :: LinearTransformContext a => Int -> a -> Int
 layerInputVectorLength layerIndex ctx = ncols
@@ -138,6 +143,7 @@ instance
   type StatKeyOf (MultiplyKey a) = MultiplyStatKey
   toStatKey _ _ = Just MkMultiplyStatKey
   tag _ = Just "Multiply"
+  minThreads _ _ key = multiplyMinThreads key.ctx
 
 -- | A file holding one serialized 'Int'. Both products and vector elements
 -- write one, and a file's size is a property of what was computed rather than
@@ -300,6 +306,8 @@ data CyclicShiftProblem = MkCyclicShiftProblem
   , dim             :: Int
   -- | How long each multiply task sleeps, in milliseconds.
   , multiplyDelayMs :: Int
+  -- | The fewest threads a multiply task may run on.
+  , multiplyMinThreads' :: Int
   }
   deriving (Eq, Ord, Generic, Binary, ToJSON, Show)
 
@@ -314,6 +322,7 @@ instance LinearTransformContext CyclicShiftProblem where
   inputVector x = static getInputVector `cAp` cPure x
   layerMatrixDims _layer x = (x.dim, x.dim)
   multiplyDelay x = 1000 * x.multiplyDelayMs
+  multiplyMinThreads x = x.multiplyMinThreads'
 
 instance Static (LinearTransformContext CyclicShiftProblem) where
   closureDict = static Dict

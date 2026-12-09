@@ -24,7 +24,8 @@ import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskInputs,
                                               taskMemoryCapped,
                                               taskMemoryEstimate, taskOutputs,
                                               taskRuntimeEstimate)
-import Hyperion.Scheduler.Task.IsTask        (IsTask (..), RunStage (..), Tag)
+import Hyperion.Scheduler.Task.IsTask        (IsTask (..), RunStage (..), Tag,
+                                              taskOutputPaths)
 import Hyperion.Scheduler.Types              (FileSize, Node (..), NumCPUs,
                                               schedulingEstimate)
 
@@ -89,7 +90,6 @@ taskLocalFileSizeMap config t =
 -- | Why no node could run a task even when that node is otherwise empty.
 data Unschedulable
   = ExceedsNodeMemory
-  | ExceedsNodeCpus
   | ExceedsNodeLocalStorage
   deriving (Eq, Ord, Show, Enum, Bounded)
 
@@ -99,9 +99,6 @@ describeUnschedulable = \case
     "estimate more memory than any node has. The estimate is capped at the \
     \node's memory so the task still runs, but that cap is a guess and the \
     \task may be killed for running out of memory"
-  ExceedsNodeCpus ->
-    "require a larger minThreads than any node has CPUs, so no node can ever \
-    \accept them and the run will stall"
   ExceedsNodeLocalStorage ->
     "need more node-local storage than any node has, so no node can ever \
     \accept them and the run will stall"
@@ -110,10 +107,12 @@ describeUnschedulable = \case
 -- that the cause is named rather than inferred from a stall. Deduplicated, so
 -- there is one entry per task type rather than per task.
 --
--- Only 'ExceedsNodeCpus' and 'ExceedsNodeLocalStorage' actually prevent
--- allocation. 'canHandleTask' caps memory at the node's own, so an oversized
--- memory estimate is scheduled regardless; it is reported because that cap is
--- optimistic, not because it blocks.
+-- Only 'ExceedsNodeLocalStorage' actually prevents allocation, and it is an
+-- estimate, so it is a warning. 'canHandleTask' caps memory at the node's own,
+-- so an oversized memory estimate is scheduled regardless; it is reported
+-- because that cap is optimistic, not because it blocks. A task whose minimum
+-- threads exceed every node's CPUs is exact and can never start: that is an
+-- error before the run ('tasksExceedingNodeCpus').
 unschedulableTaskTags
   :: IsTask a
   => Config
@@ -129,16 +128,89 @@ unschedulableTaskTags config nodes tasks = case nodes of
     ]
   where
     largestMemory       = maximum $ map (.memory) nodes
-    largestCpus         = maximum $ map (.cpus) nodes
     largestLocalStorage = maximum $ map (.localStorageSize) nodes
 
     reasonsFor t = concat
       [ [ExceedsNodeMemory | taskMemoryEstimate t > largestMemory]
-      , [ExceedsNodeCpus | taskMinThreads InitialRun t > largestCpus]
       , [ExceedsNodeLocalStorage | localStorageNeededBy t > largestLocalStorage]
       ]
 
     localStorageNeededBy t = sum $ Map.elems $ taskLocalFileSizeMap config t
+
+-- | Tasks that no node can ever start, because their minimum threads exceed
+-- every node's CPUs at each stage they may run at, with that minimum. A task
+-- with no dependencies may start at 'InitialRun' (the initial allocation) or
+-- from the queue ('InProgressRun'); any other task only from the queue. The
+-- job's nodes are fixed for the run, so such a task would leave the run
+-- stalled for good (e.g. a local job's one CPU against a minimum of 4).
+-- Failing is preferred to capping the threads, as memory is capped: a task's
+-- minimum threads may be what its computation needs, not an estimate.
+tasksExceedingNodeCpus
+  :: IsTask a
+  => [Node]
+  -> (a -> Bool)
+  -- ^ Whether the task has no dependencies
+  -> [a]
+  -> [(a, NumCPUs)]
+tasksExceedingNodeCpus nodes isIndependent tasks = case nodes of
+  [] -> []
+  _  ->
+    [ (t, if isIndependent t then min queued initial else queued)
+    | t <- tasks
+    , let queued  = taskMinThreads InProgressRun t
+          initial = taskMinThreads InitialRun t
+    , queued > largestCpus
+    , not (isIndependent t) || initial > largestCpus
+    ]
+  where
+    largestCpus = maximum $ map (.cpus) nodes
+
+-- | The error for 'tasksExceedingNodeCpus': each task type once, with how many
+-- tasks it has, their largest minimum and one task's outputs.
+describeTasksExceedingNodeCpus :: IsTask a => [Node] -> [(a, NumCPUs)] -> String
+describeTasksExceedingNodeCpus nodes tooBig = concat
+  [ "Tasks need more threads than any node has CPUs, so no node can ever start \
+    \them and the run would stall. The job's nodes have at most "
+  , show (maximum (0 : map (.cpus) nodes))
+  , " CPUs (a local job has jobNodeCpus). By tag: "
+  , List.intercalate "; "
+    [ concat
+      [ maybe "untagged" show tag, ": ", show (length group), " task(s), minThreads up to "
+      , show (maximum (map snd group)), ", e.g. outputs "
+      , show (Set.toList (taskOutputPaths t0))
+      ]
+    | (tag, group@((t0, _) : _)) <- Map.toList $ Map.fromListWith (flip (++))
+        [ (taskTag t, [(t, n)]) | (t, n) <- tooBig ]
+    ]
+  ]
+
+-- | Why the task at the head of the queue cannot start on any node, for the
+-- "All nodes are stalling" error. A node stalls only while it runs nothing, so
+-- each node's whole CPUs and memory are free; what the node-local files it
+-- keeps leave of its storage is the file service's, not known here.
+describeStalledTask :: IsTask a => Config -> [Node] -> EstimatedTask a -> String
+describeStalledTask config nodes t = concat
+  [ "The task at the head of the queue: tag ", maybe "untagged" show (taskTag t)
+  , ", outputs ", show (Set.toList (taskOutputPaths t))
+  , ". It needs minThreads ", show (taskMinThreads InProgressRun t)
+  , ", memory ", show (taskMemoryEstimate t)
+  , " (estimate), node-local storage ", show localNeed
+  , " (estimate, inputs and outputs). Nodes (all idle): "
+  , List.intercalate "; " (map describeNode nodes)
+  ]
+  where
+    localNeed = sum $ Map.elems $ taskLocalFileSizeMap config t
+    describeNode node = concat
+      [ show node.address, ": ", show node.cpus, " CPUs, memory ", show node.memory
+      , ", node-local storage ", show node.localStorageSize
+      , case blockers node of
+          [] -> " (fits when empty: its node-local storage is held by kept files)"
+          bs -> " (" <> List.intercalate ", " bs <> ")"
+      ]
+    blockers node = concat
+      [ ["too few CPUs" | taskMinThreads InProgressRun t > node.cpus]
+      , ["too little node-local storage" | localNeed > node.localStorageSize]
+      ]
 
 canHandleTask
   :: IsTask a

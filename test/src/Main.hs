@@ -33,6 +33,7 @@ import Hyperion                                hiding (opts)
 import Hyperion.Log                            qualified as Log
 import Hyperion.OsPath                         (OsPath, (</>))
 import Hyperion.OsString                       (fromString, showOs)
+import Hyperion.Scheduler.Config               qualified as SchedulerConfig
 import Hyperion.Scheduler.Test.Config          (Site)
 import Hyperion.Scheduler.Test.Config          qualified as TestConfig
 import Hyperion.Scheduler.Test.LinearTransform (CyclicShiftProblem (..),
@@ -58,6 +59,7 @@ data ProblemOptions = ProblemOptions
   { shift           :: Int
   , dim             :: Int
   , multiplyDelayMs :: Int
+  , multiplyMinThreads :: Int
   , baseDir         :: Maybe OsPath
   } deriving (Show)
 
@@ -69,6 +71,8 @@ problemOptsParser = do
     <> help "Input vector size"
   multiplyDelayMs <- option auto $ long "multiply-delay-ms" <> metavar "INT" <> value 0
     <> help "How long each multiply task sleeps, in milliseconds"
+  multiplyMinThreads <- option auto $ long "multiply-min-threads" <> metavar "INT" <> value 1
+    <> help "The fewest threads a multiply task may run on (above the node's CPUs: a task no node can start)"
   baseDir <- optional $ option (fromString <$> str) $ long "base-dir" <> metavar "DIR"
     <> help "Base directory for output files"
   pure ProblemOptions{..}
@@ -78,6 +82,7 @@ toProblem opts = MkCyclicShiftProblem
   { shift = opts.shift
   , dim = opts.dim
   , multiplyDelayMs = opts.multiplyDelayMs
+  , multiplyMinThreads' = opts.multiplyMinThreads
   }
 
 -- | @local@ options: 'ProblemOptions', the size of the fake node, and the
@@ -86,6 +91,7 @@ data LocalOptions = LocalOptions
   { problem   :: ProblemOptions
   , cpus      :: Maybe Int
   , stopAfter :: Maybe Double
+  , localStorageBytes :: Maybe Int
   } deriving (Show)
 
 localOptsParser :: Parser LocalOptions
@@ -95,6 +101,8 @@ localOptsParser = do
     <> help "CPUs to give the local node (default: all available)"
   stopAfter <- optional $ option auto $ long "stop-after" <> metavar "SECONDS"
     <> help "Also run a pass that stops this long after its start, then finish it"
+  localStorageBytes <- optional $ option auto $ long "local-storage-bytes" <> metavar "INT"
+    <> help "Node-local storage to give the local node (default 1 GiB; a few bytes stall the run)"
   pure LocalOptions{..}
 
 localOptsInfo :: ParserInfo LocalOptions
@@ -136,7 +144,10 @@ runLocal opts = withConcurrentOutput $ do
       , programLogDir   = baseDir </> "logs"
       , programDataDir  = baseDir </> "data"
       }
-    schedulerConfig = TestConfig.localSchedulerConfig (baseDir </> "node_local_storage")
+    schedulerConfig0 = TestConfig.localSchedulerConfig (baseDir </> "node_local_storage")
+    schedulerConfig = maybe schedulerConfig0
+      (\n -> schedulerConfig0 { SchedulerConfig.nodeLocalStorageSize = fromIntegral n })
+      opts.localStorageBytes
   Log.info "Running locally" (baseDir, cpus)
   -- Worker processes that the scheduler's node supervisor launches inherit it.
   setEnv localWorkersEnvVar "1"

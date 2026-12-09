@@ -29,6 +29,8 @@ import Data.Set                                 (Set)
 import Data.Set                                 qualified as Set
 import Data.Text                                qualified as Text
 import GHC.Generics                             (Generic)
+import Data.List                                (isInfixOf)
+import Hyperion                                 (WorkerAddr (..))
 import Hyperion.OsPath                          (OsPath)
 import Hyperion.OsString                        (fromString)
 import Hyperion.Scheduler.Config                (Config (..))
@@ -44,6 +46,8 @@ import Hyperion.Scheduler.StatKey               (FileStatKey,
 import Hyperion.Scheduler.Stats                 (FileStats (..),
                                                  TaskAndFileStats (..),
                                                  TaskStats (..), toTrials)
+import Hyperion.Scheduler.RunTasks.TaskDistribution (describeTasksExceedingNodeCpus,
+                                                 tasksExceedingNodeCpus)
 import Hyperion.Scheduler.Task.EstimatedTask    (EstimatedTask, estimateTask,
                                                  prepareStats, taskInputs,
                                                  taskResourceEstimates)
@@ -69,7 +73,8 @@ import Hyperion.Scheduler.TaskFiles             (MonadTaskFiles (..))
 import Hyperion.Scheduler.Test.Counted          (counted, newCounter,
                                                  resetCounter)
 import Hyperion.Scheduler.Types                 (Estimate (..), FileSize,
-                                                 NumCPUs, schedulingEstimate)
+                                                 Node (..), NumCPUs,
+                                                 schedulingEstimate)
 import System.IO.Unsafe                         (unsafePerformIO)
 
 -- * A minimal IsTask for building TaskMaps by hand
@@ -555,4 +560,36 @@ runTest = do
   testComputeTasksHaveCpus
   testThreadRangesAreOrdered
   testInstrumentationGaps
+  testTasksExceedingNodeCpus
   putStrLn "All TaskMap tests passed."
+
+-- | A task whose minimum threads exceed
+-- every node's CPUs is found before the run, at each stage it may start at.
+testTasksExceedingNodeCpus :: IO ()
+testTasksExceedingNodeCpus = do
+  let
+    node cpus = MkNode
+      { memory           = 1024 * 1024 * 1024
+      , cpus             = cpus
+      , localStoragePath = fromString "/tmp"
+      , localStorageSize = 1024 * 1024
+      , address          = LocalHost (fromString "localhost")
+      }
+    withMin n name = (testTask name [] [fromString ("/out/" <> name)])
+      { computes = True, minThreads = n, maxThreads = n }
+    big    = withMin 4 "Big"
+    small  = withMin 1 "Small"
+    exact  = withMin 2 "Exact"
+    names  = map ((.name) . fst)
+    found nodes indep = names $ tasksExceedingNodeCpus nodes indep [big, small, exact]
+  expect "a minimum of 4 on a 1-CPU node is found, alone"
+    (found [node 1] (const True) == ["Big", "Exact"])
+  expect "the largest node counts: 4 fits a 4-CPU node beside a 1-CPU one"
+    (null (found [node 1, node 4] (const False)))
+  expect "a dependent task is judged at InProgressRun"
+    (found [node 2] (const False) == ["Big"])
+  expect "no nodes: nothing to judge"
+    (null (found [] (const True)))
+  let msg = describeTasksExceedingNodeCpus [node 1] (tasksExceedingNodeCpus [node 1] (const True) [big, big, small])
+  expect "the error names the tag, the count, the minimum and the CPUs"
+    (all (`isInfixOf` msg) ["\"Big\": 2 task(s), minThreads up to 4", "at most 1 CPUs", "/out/Big"])
