@@ -34,7 +34,8 @@ import Hyperion.Scheduler.Task.IsTask        (IsTask (..),
                                               RunStage (..), Tag,
                                               taskHasClosure, taskInputPaths,
                                               taskOutputPaths, taskStatKey)
-import Hyperion.Scheduler.Task.TaskLink      (HasTaskChain (..), toTaskEdges)
+import Hyperion.Scheduler.Task.TaskLink      (HasTaskChain (..), toTaskEdges,
+                                              toTaskEdgesList)
 import Hyperion.Scheduler.Task.WrappedTask   (WrappedTask)
 import Hyperion.Scheduler.Types              (Estimate (..), isFromStats,
                                               modelEstimate, schedulingEstimate)
@@ -47,6 +48,11 @@ type TaskMap a = Map a (Set a)
 -- map.
 mkTaskMap :: (Monad m, HasTaskChain m r c k) => r -> c -> k -> m (TaskMap WrappedTask)
 mkTaskMap resolver cfg key = toTaskEdges (taskChain resolver cfg) key
+
+-- | 'mkTaskMap' for each key, in order: the same maps, with the keys' first
+-- tasks made in parallel (with @+RTS -N@; see 'toTaskEdgesList').
+mkTaskMaps :: (Monad m, HasTaskChain m r c k) => r -> c -> [k] -> m [TaskMap WrappedTask]
+mkTaskMaps resolver cfg keys = toTaskEdgesList (taskChain resolver cfg) keys
 
 -- | Update all tasks (keys and values) in a TaskMap. A dependency in the
 -- values becomes the updated task from the keys, so that each task is one
