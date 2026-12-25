@@ -31,25 +31,42 @@ import System.Posix.Files.PosixString qualified as Posix
 
 class Monad m => MonadTaskFiles m where
   -- | The size of the regular file at the path, 'Nothing' if nothing is
-  -- there. Throws if something else is there, e.g. a directory.
+  -- there. Throws if something else is there, e.g. a directory. On a shared file
+  -- system the size can be out of date: use it for estimates only.
   taskFileSize :: OsPath -> m (Maybe FileSize)
 
 -- | Whether the task file exists. See 'taskFileSize'.
 doesTaskFileExist :: MonadTaskFiles m => OsPath -> m Bool
 doesTaskFileExist = fmap isJust . taskFileSize
 
--- | 'taskFileSize' with one stat call, following symlinks.
+-- | 'taskFileSize', following symlinks, with a cheap call where that is enough.
+--
+-- With 'Posix.DontSync' statx need not ask the servers that hold the file's data.
+-- For files that a node had not looked at before, it took 1 to 2 ms on
+-- Expanse's Lustre, where stat took 40 to 70 ms. The size it gives can be out of
+-- date, and Lustre gives 0 for a size it does not know. So stat decides when the
+-- size is 0, and also when statx fails, as it does on systems without it.
 statTaskFile :: OsPath -> IO (Maybe FileSize)
 statTaskFile path =
-  try @IOException (Posix.getFileStatus (getOsString path)) >>= \case
+  try @IOException statx >>= \case
     Left e
       | isDoesNotExistError e -> pure Nothing
-      | otherwise             -> throwIO e
     Right status
-      | Posix.isRegularFile status ->
-          pure $ Just $ fromIntegral $ Posix.fileSize status
-      | otherwise ->
-          ioError $ userError $ "Task file is not a regular file: " <> show path
+      | Posix.isRegularFileX status, Posix.fileSizeX status > 0 ->
+          pure $ Just $ fromIntegral $ Posix.fileSizeX status
+    _ -> try @IOException stat >>= \case
+      Left e
+        | isDoesNotExistError e -> pure Nothing
+        | otherwise             -> throwIO e
+      Right status
+        | Posix.isRegularFile status ->
+            pure $ Just $ fromIntegral $ Posix.fileSize status
+        | otherwise ->
+            ioError $ userError $ "Task file is not a regular file: " <> show path
+  where
+    stat  = Posix.getFileStatus (getOsString path)
+    statx = Posix.getExtendedFileStatus Nothing (getOsString path)
+      Posix.DontSync (Posix.StatxType <> Posix.StatxSize)
 
 -- | Task files as the scheduler sees them while building a task map: each path
 -- is stat'ed once, and node-local paths are absent. Such a file from before
