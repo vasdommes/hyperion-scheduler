@@ -241,11 +241,6 @@ runNodeLoop
         liftIO $ atomically $ writeTVar isNodeStallingVar NotStalling
         return Nothing
 
-    checkChangeActiveUsagesResponse :: Response -> Process ()
-    checkChangeActiveUsagesResponse r = case r of
-      ChangeActiveUsagesSuccess -> return ()
-      _ -> Log.throwError $ "Failed to change active file usages: " ++ show r
-
     -- Remove a task from the taskQueue if it has memory less than freeMem
     -- and try to reserve space for input/output files on the local storage.
     -- In case of success, returns (read taskQueue, tryPeek taskQueue)
@@ -269,7 +264,7 @@ runNodeLoop
                 -- Mark input files as used, so they won't be deleted until the task finishes.
                 -- NB: this should be done now (and not in remoteRunAndUpdateNodeStatus before/after fetching)
                 -- to ensure that the Reserve request from the next `dequeueTask` will not try to delete these files.
-                _ <- checkChangeActiveUsagesResponse <$> incrementActiveFileUsages fileService (taskInputPaths t) node.address
+                incrementActiveFileUsages fileService (taskInputPaths t) node.address
                 (newTask, mNextTaskInQueue) <- liftIO $ atomically $ do
                   liftA2 (,) (TPrioQueue.read taskQueue) (TPrioQueue.tryPeek taskQueue)
                 notifyChangeM taskQueueNotifier
@@ -409,8 +404,10 @@ runNodeLoop
         RegisterSuccess -> pure ()
         _               -> Log.throwError $ "Failed to register output files: " ++ show (node.address, registerRes)
 
-      _ <- lift $ checkChangeActiveUsagesResponse <$>
-        decrementActiveFileUsages fileService (taskInputPaths task) node.address
+      -- The tasks of the initial allocation were not counted as using their inputs.
+      -- They have none that are node-local (see validateNodeLocalInputs), and only
+      -- those are counted.
+      lift $ decrementActiveFileUsages fileService (taskInputPaths task) node.address
 
       -- The summaries from the sizes the input files had when the task ran:
       -- by now every input exists and its size has been measured.
