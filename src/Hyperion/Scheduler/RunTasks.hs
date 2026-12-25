@@ -27,7 +27,8 @@ import Control.Distributed.Process.Async            qualified as Async
 import Control.Exception                            (evaluate)
 import Control.Monad                                (foldM, forM_, forever,
                                                      unless, void, when)
-import Control.Monad.Catch                          (Handler (..), catches)
+import Control.Monad.Catch                          (Handler (..), catches,
+                                                     finally, onException)
 import Control.Monad.IO.Class                       (liftIO)
 import Control.Monad.Reader                         (lift)
 import Control.Monad.Writer                         (Writer, runWriter, tell)
@@ -68,7 +69,8 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
 import Hyperion.Scheduler.RemoteUtil                (AsyncFailedException (..),
                                                      asyncLinkedLocalJob,
                                                      getJobNodes, runUntil,
-                                                     throwOnAsyncFailed)
+                                                     throwOnAsyncFailed,
+                                                     waitUntilEnded)
 import Hyperion.Scheduler.RunTasks.NodeStatus       (NodeStatus)
 import Hyperion.Scheduler.RunTasks.NodeStatus       qualified as NodeStatus
 import Hyperion.Scheduler.RunTasks.ProgressMap      (ProgressMap)
@@ -713,7 +715,19 @@ runTaskMap config deadline taskMap = do
       cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService taskQueueNotifier cleanupQueue
       lift $ throwOnAsyncFailed cleanupLoopHandle
 
-      finished <- finishesBefore deadline $ monitorProgressAndDeps
+      let
+        -- Cancel all before waiting for any: one that fails meanwhile would
+        -- interrupt the wait.
+        -- NB: we use cancel instead of e.g. cancelKill to ensure that nodeLoop task will finish with AsyncCancelled.
+        -- Finishing with AsyncFailed or AsyncLinkFailed will trigger throwOnAsyncFailed.
+        -- At the deadline, or in a failed run, this also kills the running tasks: they are linked to their nodeLoop.
+        cancelNodeLoops = lift $ do
+          mapM_ Async.cancel nodeLoopHandleMap
+          mapM_ (waitUntilEnded . Async.asyncWorker) nodeLoopHandleMap
+
+      -- The node loops end before the services that they use, also in a failed run.
+      finished <- flip onException (lift $ Async.cancel cleanupLoopHandle) $
+        flip finally cancelNodeLoops $ finishesBefore deadline $ monitorProgressAndDeps
         config
         taskQueue
         taskQueueNotifier
@@ -724,10 +738,6 @@ runTaskMap config deadline taskMap = do
         cleanupQueue
         nodeStatusMap
         (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
-      -- NB: we use cancelWait instead of e.g. cancelKill to ensure that nodeLoop task will finish with AsyncCancelled.
-      -- Finishing with AsyncFailed or AsyncLinkFailed will trigger throwOnAsyncFailed.
-      -- At the deadline, this also kills the running tasks: they are linked to their nodeLoop.
-      mapM_ (lift . Async.cancelWait) nodeLoopHandleMap
       -- The cleanup loop exits only after all tasks finish.
       void $ lift $ (if finished then Async.wait else Async.cancelWait) cleanupLoopHandle
       records <- flushQueue taskRecordQueue

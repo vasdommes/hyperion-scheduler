@@ -22,8 +22,24 @@ The ready workers use memory that task estimates do not count: 20–40 MB each
 on Expanse, i.e. 3–5 GB per node at 128 CPUs. Leave room for it when you set
 `nodeMemory`.
 
-With `HYPERION_SCHEDULER_NODE_SUPERVISORS=0`, read by the master, the master
-launches each worker itself.
+## Lost workers
+
+A run holds all its nodes, so losing a worker must not leave them idle.
+
+- A worker has 5 minutes to connect (`Hyperion.Job.timeForJobWorkerToConnect`).
+- A task's worker that is lost before it connects has been sent no work, so
+  another is launched, up to 3 in all. Then the task fails.
+- A worker that dies while it runs a task, or is ready for its next one, fails
+  the run. The task is not run again: it may have left part of its output.
+- A file sender, file manager or node supervisor that does not start, or that
+  ends during the run, fails the run with an error that names it and its node.
+- A worker that copies files, if it dies, fails the run when it is next needed.
+
+After a failed run no worker is left, but a program that a killed worker had
+started goes on until the job ends.
+
+A worker that is connected but hangs looks like one whose task takes long, so
+nothing here notices it.
 
 ## Building
 
@@ -36,8 +52,8 @@ stack build
 ### Unit tests
 
 Tests for task maps (validation, replacement, placeholders, input sizes),
-statistics and estimates, input summaries, stored files, deadlines and the
-counts of files in use. No cluster; those that touch the filesystem do so in a
+statistics and estimates, input summaries, stored files, deadlines, the counts
+of files in use and services that are lost. No cluster; those that touch the filesystem do so in a
 temporary directory:
 
 ```sh
@@ -61,8 +77,7 @@ stack exec -- hyperion-scheduler-test local \
 ```
 
 The scheduler and its node supervisor run in this process, and each task runs
-on a new worker process (or on a thread of this process, with
-`HYPERION_SCHEDULER_NODE_SUPERVISORS=0`). A single node is reported to the
+on a new worker process. A single node is reported to the
 scheduler with `--cpus` CPUs (all cores by default). `--base-dir` defaults to `tmp/hyperion-scheduler-linear-transform-test`
 in the current directory and holds the results, the logs, and
 `node_local_storage/`, which stands in for a compute node's local scratch so the
