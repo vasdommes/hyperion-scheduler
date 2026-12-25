@@ -51,6 +51,7 @@ import Hyperion.Scheduler.Task.EstimatedTaskMap (estimatedTasks,
                                                  mkEstimatedTaskMap)
 import Hyperion.Scheduler.Task.IsTask           (InputInfos, IsTask (..),
                                                  ResourceEstimates (..),
+                                                 RunStage (..),
                                                  TaskEstimation (..),
                                                  TaskShape (..), filesOnlyShape,
                                                  taskInputPaths,
@@ -83,6 +84,8 @@ data TestTask = MkTestTask
     -- ^ Whether the task has something to run remotely. The closure itself is
     -- never forced: these tests only ask whether one exists.
   , minThreads    :: NumCPUs
+  , moreInQueue   :: NumCPUs
+    -- ^ Added to both limits when the task starts from the queue.
   , maxThreads    :: NumCPUs
   } deriving (Eq, Ord, Show, Generic, ToJSON)
 
@@ -108,8 +111,8 @@ instance IsTask TestTask where
   taskClosure t
     | t.computes = Just $ error "TestTask closure is never run"
     | otherwise  = Nothing
-  taskMinThreads _ t  = t.minThreads
-  taskMaxThreads _ t  = t.maxThreads
+  taskMinThreads s t  = t.minThreads + if s == InProgressRun then t.moreInQueue else 0
+  taskMaxThreads s t  = t.maxThreads + if s == InProgressRun then t.moreInQueue else 0
   taskIsPlaceholder t = t.isPlaceholder
 
 testTask :: String -> [OsPath] -> [OsPath] -> TestTask
@@ -120,6 +123,7 @@ testTask name ins outs = MkTestTask
   , isPlaceholder = False
   , computes      = False
   , minThreads    = 1
+  , moreInQueue   = 0
   , maxThreads    = 1
   }
 

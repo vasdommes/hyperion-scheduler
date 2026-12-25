@@ -15,9 +15,7 @@ module Hyperion.Scheduler.RunTasks
 )
 where
 
-import Control.Concurrent.STM                       (TVar, atomically, check,
-                                                     newTVarIO, readTVar,
-                                                     writeTVar)
+import Control.Concurrent.STM                       (atomically)
 import Control.Concurrent.Utils                     (Lock, mkExclusiveLock,
                                                      withLock)
 import Control.DeepSeq                              (force)
@@ -32,7 +30,7 @@ import Control.Monad.Catch                          (Handler (..), catches,
 import Control.Monad.IO.Class                       (liftIO)
 import Control.Monad.Reader                         (lift)
 import Control.Monad.Writer                         (Writer, runWriter, tell)
-import Data.List.Extra                              (nubOrd, partition)
+import Data.List.Extra                              (partition)
 import Data.List.NonEmpty                           (NonEmpty (..))
 import Data.List.NonEmpty                           qualified as NonEmpty
 import Data.Map.Strict                              (Map, (!?))
@@ -50,8 +48,7 @@ import Hyperion.Log                                 qualified as Log
 import Hyperion.Scheduler.ConcurrentQueue           (ConcurrentQueue,
                                                      flushQueue, newQueue,
                                                      readAndFlushQueue,
-                                                     readQueue, writeListQueue,
-                                                     writeQueue)
+                                                     readQueue, writeQueue)
 import Hyperion.Scheduler.Config                    (Config (..))
 import Hyperion.Scheduler.FilePath                  (ClusterFilePath (..),
                                                      VirtualFilePath (..),
@@ -82,9 +79,15 @@ import Hyperion.Scheduler.RunTasks.Report           (reportAfterRun,
 import Hyperion.Scheduler.RunTasks.Shared           (Shared (..), newShared,
                                                      readShared)
 import Hyperion.Scheduler.RunTasks.Shared           qualified as Shared
+import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
+                                                     newStallDetector,
+                                                     recordAttempt,
+                                                     recordSettled,
+                                                     recordStarted,
+                                                     waitForStall)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
-                                                     distributeTasksToNodesWithScores)
+                                                     distributeInitialTasks)
 import Hyperion.Scheduler.RunTasks.TaskPriority     (TaskPriority,
                                                      mkTaskPriorityHelper,
                                                      taskPriority)
@@ -133,20 +136,6 @@ import Hyperion.Scheduler.WorkerPool                (TWorker (workerId),
 type FilePathResolveMap = Map VirtualFilePath ClusterFilePath
 type FileSizeMap = Map VirtualFilePath FileSize
 
--- `StallingAt task` means that node is idle
--- but cannot dequeue the task from taskQueue
--- e.g. because local storage is running out of space.
-data IsNodeStalling a = NotStalling | StallingAt a
-  deriving (Eq, Ord)
-
--- If all nodes are stalling at the same task (the first task in the taskQueue), then we cannot progress.
--- NB: if some node reports `StallingAt somePreviousTask`, then it is not global stalling yet.
--- allNodesStalling returns False in this case.
-allNodesStalling :: Ord a => [IsNodeStalling a] -> Bool
-allNodesStalling statuses = case nubOrd statuses of
-  [StallingAt _] -> True
-  _              -> False
-
 -- | Handle tasks for a single node. When the NodeStatus in
 -- 'nodeStatusVar' changes, dequeue as many tasks as will fit given
 -- memory and CPU constraints, and run them on the node, updating
@@ -163,7 +152,7 @@ runNodeLoop
   -> FileService
   -> WorkerPool
   -> Shared IO NodeStatus
-  -> TVar (IsNodeStalling (EstimatedTask a))
+  -> StallDetector Node (EstimatedTask a)
   -> TPrioQueue TaskPriority (EstimatedTask a)
   -> TChangeNotifier
   -> Lock
@@ -179,7 +168,7 @@ runNodeLoop
   fileService
   workerPool
   nodeStatusVar
-  isNodeStallingVar
+  stallDetector
   taskQueue
   taskQueueNotifier
   taskQueueLock
@@ -220,28 +209,20 @@ runNodeLoop
     -- (i.e. when either other tasks have finished, or other nodes have taken things from the taskQueue).
     -- Finally, return that first element.
     blockUntilNewTask :: Job (EstimatedTask a)
-    blockUntilNewTask = runWithRetry taskQueueNotifier $ do
+    blockUntilNewTask = runWithRetry taskQueueNotifier $ \numChanges -> do
       status <- liftIO $ readShared nodeStatusVar
       let
         freeMem  = node.memory - status.memoryInUse
         freeCpus = node.cpus   - status.cpusInUse
-      if freeCpus > 0 then do
-        (maybeTask, mNextTaskInQueue) <- dequeueTask freeMem freeCpus
-
-        -- Node is stalling if it is empty and cannot take the next task from taskQueue
-        liftIO $ atomically $ writeTVar isNodeStallingVar $
-          if status == NodeStatus.empty && isNothing maybeTask then
-            case mNextTaskInQueue of
-              Just t  -> StallingAt t
-              Nothing -> NotStalling
-          else
-            NotStalling
-
-        return maybeTask
-      -- Optimize for the case (freeCpus == 0), avoid extra synchronization in dequeueTask
-      else do
-        liftIO $ atomically $ writeTVar isNodeStallingVar NotStalling
-        return Nothing
+      (maybeTask, mNextTaskInQueue) <-
+        if freeCpus > 0 then
+          dequeueTask freeMem freeCpus
+        -- Optimize for the case (freeCpus == 0), avoid extra synchronization in dequeueTask
+        else
+          pure (Nothing, Nothing)
+      liftIO $ atomically $ recordAttempt stallDetector node numChanges $
+        if isNothing maybeTask then mNextTaskInQueue else Nothing
+      pure maybeTask
 
     -- Remove a task from the taskQueue if it has memory less than freeMem
     -- and try to reserve space for input/output files on the local storage.
@@ -251,7 +232,7 @@ runNodeLoop
     -- NB: we return the second element (the first remaining task in taskQueue) here
     --     instead of calling `tryPeek taskQueue` later
     --     to ensure `atomic` behaviour guarded by taskQueueLock.
-    --     This ensures that the correct task is passed to isNodeStallingVar.
+    --     This ensures that the correct task is passed to recordAttempt.
     dequeueTask
       :: MemorySize -> NumCPUs
       -> Job (Maybe (EstimatedTask a), Maybe (EstimatedTask a))
@@ -329,6 +310,7 @@ runNodeLoop
           asyncTaskHandle <- asyncLinkedLocalJob $ remoteRunAndUpdateNodeStatus alloc
           lift $ throwOnAsyncFailed asyncTaskHandle
 
+      liftIO $ atomically $ recordStarted stallDetector (length allocList)
       -- Add all the tasks to NodeStatus
       liftIO $ Shared.withWrite_ nodeStatusVar $
         \s -> foldr NodeStatus.addTask s allocList
@@ -450,13 +432,14 @@ runNodeLoop
         allocation = allocateCpusToTasks InProgressRun freeCpus (NonEmpty.toList newTasks)
       runRemoteTasks allocation
 
-cleanupLoop :: Config -> FileService -> TChangeNotifier -> CleanupQueue -> Job ()
-cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
+cleanupLoop :: Config -> FileService -> StallDetector Node a -> CleanupQueue -> Job ()
+cleanupLoop config fileService stallDetector cleanupQueue = lift go where
   go = do
-    mPaths <- readAndFlushQueue cleanupQueue
+    cleanups <- readAndFlushQueue cleanupQueue
     let
-      paths = [p | Just p <- NonEmpty.toList mPaths]
-      shouldExit = any isNothing mPaths
+      pathsByTask = catMaybes $ NonEmpty.toList cleanups
+      paths = concat pathsByTask
+      shouldExit = any isNothing cleanups
       (localPaths, globalPaths) = partition (isNodeLocal config) paths
       -- TODO merge and/or check responses
       checkResponse response = case response of
@@ -470,9 +453,9 @@ cleanupLoop config fileService taskQueueNotifier cleanupQueue = lift go where
     globalResponses <- deleteGlobalFiles fileService globalPaths
     mapM_ checkResponse globalResponses
 
-    -- Notify task queue readers that we cleaned up some disk space.
+    -- This notifies task queue readers that we cleaned up some disk space.
     -- This helps if they couldn't reserve disk space for a task.
-    notifyChangeM taskQueueNotifier
+    liftIO $ atomically $ recordSettled stallDetector (length pathsByTask)
     unless shouldExit go
 
 
@@ -492,17 +475,22 @@ monitorProgressAndDeps
   -> TaskGraph a
   -> CleanupDependenciesMap
   -> CleanupQueue
-  -> Map Node (Shared IO NodeStatus, TVar (IsNodeStalling a))
+  -> StallDetector Node a
+  -> Map Node (Shared IO NodeStatus)
   -> ProgressMap
   -> Job ()
-monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue nodeStatusMap initProgressMap = do
+monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue stallDetector nodeStatusMap initProgressMap = do
   Log.info "Building" (catMaybes (Map.keys initProgressMap))
   report initProgressMap
   start <- liftIO getCurrentTime
 
   monitorStallingHandle <- lift $ Async.asyncLinked $ Async.task $ do
-    waitForGlobalStalling
-    _ <- Log.throwError "All nodes are stalling: no tasks are running and the next task cannot be taken from the queue."
+    task <- liftIO $ atomically $ waitForStall stallDetector
+    _ <- Log.throwError $
+      "All nodes are stalling: no tasks are running and the next task cannot be taken \
+      \from the queue (tag, outputs, minThreads, node-local files): " <>
+      show ( taskTag task, taskOutputPaths task, taskMinThreads InProgressRun task
+           , taskFilesToCleanup config task )
     return ()
   lift $ throwOnAsyncFailed monitorStallingHandle
 
@@ -521,7 +509,7 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
     -- TODO: Properly indent the progress bars
     report progressMap = do
       ProgressMap.displayLog progressMap
-      nodeStatuses <- liftIO $ traverse (readShared . fst) nodeStatusMap
+      nodeStatuses <- liftIO $ traverse readShared nodeStatusMap
       Log.text $ "Nodes: \n" <> NodeStatus.display (Map.elems nodeStatuses)
 
     reportIfAfterInterval lastReportTime progressMap = do
@@ -543,18 +531,10 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
             (cleanupDepCounts', pathsToCleanup) = runWriter $
               decrementCleanupCounts filesToCleanup cleanupDepCounts
           withLock taskQueueLock $ mapM_ (TPrioQueue.write taskQueue) newTasks
-          writeListQueue cleanupQueue $ map Just pathsToCleanup
+          writeQueue cleanupQueue $ Just pathsToCleanup
           notifyChangeM taskQueueNotifier
           lastReportTime' <- reportIfAfterInterval lastReportTime progressMap'
           go lastReportTime' depCounts' cleanupDepCounts' progressMap'
-
-    -- Wait until all nodes are stalling.
-    waitForGlobalStalling :: Process ()
-    waitForGlobalStalling = do
-      let isStallingVars = map snd $ Map.elems nodeStatusMap
-      liftIO $ atomically $ do
-        globalStalling <- allNodesStalling <$> mapM readTVar isStallingVars
-        check globalStalling
 
 type TaskRecords a = [TaskRecord a]
 
@@ -624,15 +604,13 @@ runTaskMap config deadline taskMap = do
   either Log.throw pure $ validateNodeLocalInputs config taskMap
   nodes <- getJobNodes config
   reportBeforeRun config nodes taskMap
+  let getTaskPriority = taskPriority $ mkTaskPriorityHelper nodes taskGraph
+  -- TODO: check disk space when computing initialAllocs
+  -- TODO: seems that it is non-deterministic and often returns empty allocations, how???
+  (initialAllocs, moreIndependentTasks) <-
+    either Log.throw pure $ distributeInitialTasks config nodes taskGraph getTaskPriority
   withFileService config nodes $ \fileService -> withWorkerPool nodes $ \workerPool -> do
       let
-        getTaskPriority = taskPriority $ mkTaskPriorityHelper nodes taskGraph
-        -- TODO: check disk space when computing initialAllocs
-        -- TODO: seems that it is non-deterministic and often returns empty allocations, how???
-        (initialAllocs, moreIndependentTasks) =
-          --distributeTasksToNodes nodes (TaskGraph.independentKeys taskGraph)
-          distributeTasksToNodesWithScores 0.75 config nodes (TaskGraph.independentKeys taskGraph) getTaskPriority
-
         toFileInfos t = Set.toList $ Set.union (taskInputs t) (taskOutputs t)
         toFileSizeMap t = Map.fromList
           [ (fileInfo.path, schedulingEstimate fileInfo.fileSize)
@@ -649,8 +627,10 @@ runTaskMap config deadline taskMap = do
       -- 2. We take a task from the queue (`TPrioQueue.read` in `dequeueTask`)
       -- 3. We finish task in `remoteRunAndUpdateNodeStatus`
       --   (i.e. available memory, CPUs and disk space are updated)
+      -- 4. We delete files that are no longer needed (`recordSettled` in `cleanupLoop`)
       -- TODO: the third case could be handled via separate notifiers for each node.
       taskQueueNotifier <- liftIO newChangeNotifierIO
+      stallDetector <- liftIO $ newStallDetector taskQueueNotifier (Map.keys initialAllocs)
       taskQueue <- TPrioQueue.new getTaskPriority
       -- A lock to ensure that `dequeueTask` is atomic.
       taskQueueLock <- liftIO mkExclusiveLock
@@ -665,12 +645,10 @@ runTaskMap config deadline taskMap = do
       mapM_ (TPrioQueue.write taskQueue) moreIndependentTasks
       nodeLoopMap
         :: Map Node
-             ( (Shared IO NodeStatus, TVar (IsNodeStalling (EstimatedTask a)))
-             , Async () )
+             (Shared IO NodeStatus, Async ())
         <- flip Map.traverseWithKey initialAllocs $
         \node alloc -> do
           nodeStatusVar <- liftIO $ newShared NodeStatus.empty
-          isNodeStallingVar <- liftIO $ newTVarIO NotStalling
           -- TODO: move workerPool to nodeStatusVar?
           loopHandle <- asyncLinkedLocalJob $ do
             -- NB: If we don't catch an exception here, then
@@ -692,7 +670,7 @@ runTaskMap config deadline taskMap = do
               fileService
               workerPool
               nodeStatusVar
-              isNodeStallingVar
+              stallDetector
               taskQueue
               taskQueueNotifier
               taskQueueLock
@@ -707,12 +685,12 @@ runTaskMap config deadline taskMap = do
                 , Handler (Log.throw  @_ @RemoteError)
                 ]
           lift $ throwOnAsyncFailed loopHandle
-          pure ((nodeStatusVar, isNodeStallingVar), loopHandle)
+          pure (nodeStatusVar, loopHandle)
       let
         nodeLoopHandleMap = fmap snd nodeLoopMap
         nodeStatusMap  = fmap fst nodeLoopMap
 
-      cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService taskQueueNotifier cleanupQueue
+      cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService stallDetector cleanupQueue
       lift $ throwOnAsyncFailed cleanupLoopHandle
 
       let
@@ -736,6 +714,7 @@ runTaskMap config deadline taskMap = do
         taskGraph
         cleanupDependencies
         cleanupQueue
+        stallDetector
         nodeStatusMap
         (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
       -- The cleanup loop exits only after all tasks finish.
@@ -781,8 +760,9 @@ estimationWithInputSizes sizes task = (taskShape task).estimate known
         _ -> error $
           "estimationWithInputSizes: no size for input " <> show file.path
 
+-- For each finished task, the files that are no longer needed.
 -- Nothing means "no more cleanups expected, exit"
-type CleanupQueue = ConcurrentQueue (Maybe VirtualFilePath)
+type CleanupQueue = ConcurrentQueue (Maybe [VirtualFilePath])
 
 buildCleanupDependenciesMap
   :: IsTask a
