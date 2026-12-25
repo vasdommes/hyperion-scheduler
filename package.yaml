@@ -1,5 +1,5 @@
 name: hyperion-scheduler
-version: '0.3.0.0'
+version: '0.4.0.0'
 author:
 - Vasiliy Dommes
 - David Simmons-Duffin
@@ -40,8 +40,8 @@ library:
   - exceptions
   - extra
   - file-io
-  - hyperion
-  - hyperion-util
+  - hyperion >= 0.3
+  - hyperion-util >= 0.3
   - min-max-pqueue
   - monoidal-containers
   - mtl
@@ -78,7 +78,6 @@ executables:
     - base
     - binary
     - bootstrap-build
-    - concurrent-output
     - directory
     - hyperion
     - hyperion-scheduler

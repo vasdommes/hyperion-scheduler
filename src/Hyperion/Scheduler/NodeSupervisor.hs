@@ -54,6 +54,7 @@ import Control.Monad                 (forM, forM_, forever, join, replicateM_,
                                       void, when)
 import Control.Monad.Catch           (bracket, onException, throwM, try)
 import Control.Monad.Extra           (unlessM, whenM)
+import Data.Aeson                    ((.=))
 import Data.Binary                   (Binary)
 import Data.ByteString.Lazy          (ByteString)
 import Data.IORef                    (IORef, modifyIORef', newIORef, readIORef,
@@ -68,17 +69,17 @@ import Hyperion                      (Closure, Dict (..),
                                       HyperionStaticConfig (..), Job,
                                       Service (..), ServiceId, Static (..),
                                       WorkerAddr, WorkerLauncher (..), cAp,
-                                      cPure, emptyOnServiceExit,
-                                      emptyStoreCancelAction,
-                                      getWorkerStaticConfig, remoteEvalOnWorker,
+                                      cPure, getWorkerStaticConfig, remoteEvalOnWorker,
                                       withWorker)
-import Hyperion.Command              (hyperionWorkerCommand)
+import Hyperion.CommandLine          (CommandLine (..))
+import Hyperion.Config               (timeForJobWorkerToConnect)
 import Hyperion.Log                  qualified as Log
 import Hyperion.OsPath               (OsPath)
-import Hyperion.OsString             (OsString, toString)
-import Hyperion.Scheduler.RemoteUtil (timeForJobWorkerToConnect,
-                                      withRemoteService)
+import Hyperion.OsString             (toString)
+import Hyperion.Scheduler.RemoteUtil (withRemoteService)
 import Hyperion.Util                 (myExecutable, tryLogException)
+import Hyperion.WorkerCommand        (WorkerArguments (..),
+                                      hyperionWorkerCommand)
 import System.CPUTime                (getCPUTime)
 import System.Exit                   (ExitCode (..))
 import System.Process                (createProcess, proc, terminateProcess,
@@ -156,15 +157,17 @@ supervisorMain logPaths startupPort = do
   when (selfNode /= masterNode) $ liftIO $ setCapabilities 2
   exe <- liftIO myExecutable
   staticConfig <- getWorkerStaticConfig
+  logThreshold <- Log.getThreshold
   let
     -- Started like the workers that hyperion launches.
-    workerCommand logPath service =
-      staticConfig.workerCommand $ hyperionWorkerCommand exe service logPath
+    workerCommand logFile service =
+      hyperionWorkerCommand staticConfig.workerWrapper exe MkWorkerArguments
+        { service = service, logFile = logFile, logThreshold = logThreshold }
   startTime <- liftIO getMonotonicTime
   st <- liftIO $ SupervisorState
     <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO (0, 0, 0)
-  slots <- forM logPaths $ \logPath -> do
-    slotPid <- spawnLocal $ slotLoop st (workerCommand logPath)
+  slots <- forM logPaths $ \logFile -> do
+    slotPid <- spawnLocal $ slotLoop st workerCommand logFile
     -- A slot that dies would leave its requests unanswered: die with it, so
     -- that the master notices.
     link slotPid
@@ -189,10 +192,15 @@ supervisorMain logPaths startupPort = do
           wall <- subtract startTime <$> getMonotonicTime
           cpu <- (/ 1e12) . fromIntegral <$> getCPUTime
           caps <- getNumCapabilities
-          waits <- readTVarIO st.readyWaits
-          Log.info "NodeSupervisor (wall s, CPU s, capabilities, \
-            \ready waits (n, total s, max s))"
-            (wall, cpu :: Double, caps, waits)
+          (waits, waitSeconds, maxWaitSeconds) <- readTVarIO st.readyWaits
+          Log.event "NodeSupervisor: Statistics"
+            [ "wallSeconds"         .= wall
+            , "cpuSeconds"          .= (cpu :: Double)
+            , "capabilities"        .= caps
+            , "readyWaits"          .= waits
+            , "readyWaitSeconds"    .= waitSeconds
+            , "maxReadyWaitSeconds" .= maxWaitSeconds
+            ]
         forM_ slots unlink
         stopAll slots
   loop
@@ -222,18 +230,18 @@ sendReply (TaskRequest _ replyPort) = sendChan replyPort
 -- and how to shut the worker down afterwards.
 data ReadyWorker = ReadyWorker (SendPort TaskRequest) (IO ())
 
--- | The command that starts a worker for the service.
-type WorkerCommand = Service -> (OsString, [OsString])
+-- | The command that starts a worker with the given log file for the service.
+type WorkerCommand = OsPath -> Service -> CommandLine
 
 -- | Run requests, one at a time, each on a fresh worker launched in advance.
-slotLoop :: SupervisorState -> WorkerCommand -> Process ()
-slotLoop st workerCommand = do
+slotLoop :: SupervisorState -> WorkerCommand -> OsPath -> Process ()
+slotLoop st workerCommand logFile = do
   self <- getSelfPid
   hosts <- liftIO $ newIORef Set.empty
   let
     newHost = do
       readyVar <- liftIO newEmptyMVar
-      pid <- spawnLocal $ hostWorker workerCommand readyVar
+      pid <- spawnLocal $ hostWorker workerCommand logFile readyVar
       liftIO $ modifyIORef' hosts (Set.insert pid)
       pure (pid, readyVar)
     forgetHost pid = liftIO $ modifyIORef' hosts (Set.delete pid)
@@ -305,8 +313,8 @@ slotLoop st workerCommand = do
 
 -- | Launch a worker, start its task receiver, pass the worker to the slot,
 -- and shut it down when the slot releases it.
-hostWorker :: WorkerCommand -> MVar (Either String ReadyWorker) -> Process ()
-hostWorker workerCommand readyVar = do
+hostWorker :: WorkerCommand -> OsPath -> MVar (Either String ReadyWorker) -> Process ()
+hostWorker workerCommand logFile readyVar = do
   starting <- liftIO $ newIORef Nothing
   released <- liftIO newEmptyMVar
   let
@@ -333,7 +341,7 @@ hostWorker workerCommand readyVar = do
         writeIORef starting Nothing
         putMVar readyVar $ Right $ ReadyWorker taskPort (putMVar released ())
         takeMVar released
-  result <- try $ withWorker (slotLauncher workerCommand starting) useWorker
+  result <- try $ withWorker (slotLauncher workerCommand logFile starting) useWorker
   case result of
     Right () -> pure ()
     Left (e :: SomeException) ->
@@ -377,15 +385,15 @@ data WorkerExited = WorkerExited ServiceId ExitCode
 -- waiting for a timeout. A worker that dies later is noticed by the slot's
 -- monitor.
 slotLauncher
-  :: WorkerCommand -> IORef (Maybe ServiceId) -> WorkerLauncher ServiceId
-slotLauncher workerCommand starting = WorkerLauncher
-  { withLaunchedWorker = \_ service go -> do
-      let (cmd, args) = workerCommand service
+  :: WorkerCommand -> OsPath -> IORef (Maybe ServiceId) -> WorkerLauncher ServiceId
+slotLauncher workerCommand slotLogFile starting = WorkerLauncher
+  { withLaunchedWorker = \logFile service go -> do
+      let command = workerCommand logFile service
       hostThread <- liftIO myThreadId
       let isStarting = (== Just service.serviceId) <$> readIORef starting
       liftIO $ writeIORef starting (Just service.serviceId)
       (_, _, _, handle) <- liftIO $
-        createProcess $ proc (toString cmd) (map toString args)
+        createProcess $ proc (toString command.executable) (map toString command.arguments)
       terminated <- liftIO $ newIORef False
       void $ liftIO $ forkIO $ waitForProcess handle >>= \case
         ExitSuccess -> pure ()
@@ -397,9 +405,9 @@ slotLauncher workerCommand starting = WorkerLauncher
       go service.serviceId `onException` liftIO (whenM isStarting $ do
         writeIORef terminated True
         terminateProcess handle)
-  , overrideToLogPath = Nothing
+  , logPath           = const slotLogFile
   , connectionTimeout = Just timeForJobWorkerToConnect
   , onRemoteError     = \e _ -> throwM e
-  , storeCancelAction = emptyStoreCancelAction
-  , onServiceExit     = emptyOnServiceExit
+  , whileCancellable  = \_ _ use -> use
+  , launchLogLevel    = Log.Debug
   }

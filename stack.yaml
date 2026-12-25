@@ -5,3 +5,10 @@ flags:
   crypton:
     use_target_attributes: false
 # arch: x86_64
+extra-deps:
+- git: https://github.com/davidsd/hyperion
+  commit: a62b5d57e0aea620d3bcee9504a47a531fb2239e
+- git: https://github.com/davidsd/hyperion-static-plugin
+  commit: 3541d37618e5c3248a3c2552fe14f56590a066fc
+- git: https://gitlab.com/davidsd/hyperion-util.git
+  commit: 3f2927c7d2fdc2c752a26a26539711478d3abc41

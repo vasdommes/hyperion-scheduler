@@ -48,6 +48,7 @@ import Hyperion                            (Dict (..), Job, JobEnv (..),
                                             Serializable, Static, cAp,
                                             closureDict)
 import Hyperion.CallClosure                (call')
+import Hyperion.Config                     (timeForJobWorkerToConnect)
 import Hyperion.Log                        qualified as Log
 import Hyperion.Scheduler.Config           (Config (..))
 import Hyperion.Scheduler.Types            (Node (..))
@@ -232,11 +233,6 @@ withRemoteService
   -> (ProcessId -> Job a)
   -> Job a
 withRemoteService = withRemoteServiceWithin timeForServiceToStart
-
--- | How long a worker started on a node of a running job may take to connect. It
--- waits in no queue, so one that takes longer is lost.
-timeForJobWorkerToConnect :: NominalDiffTime
-timeForJobWorkerToConnect = 5 * 60
 
 -- | For the service's worker to connect, and as much again for the service to
 -- start on it.

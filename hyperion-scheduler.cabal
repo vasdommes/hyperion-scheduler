@@ -5,7 +5,7 @@ cabal-version: 1.12
 -- see: https://github.com/sol/hpack
 
 name:           hyperion-scheduler
-version:        0.3.0.0
+version:        0.4.0.0
 author:         Vasiliy Dommes,
                 David Simmons-Duffin
 maintainer:     vasdommes@gmail.com
@@ -82,8 +82,8 @@ library
     , exceptions
     , extra
     , file-io
-    , hyperion
-    , hyperion-util
+    , hyperion >=0.3
+    , hyperion-util >=0.3
     , min-max-pqueue
     , monoidal-containers
     , mtl
@@ -129,7 +129,6 @@ executable hyperion-scheduler-test
     , base
     , binary
     , bootstrap-build
-    , concurrent-output
     , directory
     , hyperion
     , hyperion-scheduler
