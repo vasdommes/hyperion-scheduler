@@ -67,6 +67,8 @@ waitForStall detector = do
   numChanges <- readTVar detector.changes
   attempts <- traverse readTVar $ Map.elems detector.failedAttempts
   -- Since the last change all have looked at the same queue, so at the same task.
+  -- (If a node lets others look while it has the first task in hand, it announces
+  -- a change before its own attempt is recorded. See 'takeTask'.)
   case sequence attempts of
     Just failed@((_, task) : _) | all ((== numChanges) . fst) failed -> pure task
     _                                                                -> retry

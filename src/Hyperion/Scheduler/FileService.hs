@@ -15,7 +15,7 @@
 -- withFileService config nodes go where
 --   go fileService = do
 --     fetchResponse <- fetchFilesToNode fileService sourceFiles destNode
---     deleteResponses <- deleteFileFromAllNodes fileService fileToDelete destNode
+--     deleteResponses <- deleteFilesFromAllNodes fileService filesToDelete
 
 module Hyperion.Scheduler.FileService
   (FileService
@@ -23,11 +23,9 @@ module Hyperion.Scheduler.FileService
   , withFileService
   , fetchFilesToNode
   , deleteGlobalFiles
-  , deleteFilesFromNode
   , deleteFilesFromAllNodes
   , reserveFilesOnNode
   , registerFilesOnNode
-  , incrementActiveFileUsages
   , decrementActiveFileUsages
   ) where
 
@@ -103,10 +101,6 @@ getFileManager service node = case Map.lookup node managers of
 fetchFilesToNode :: FileService -> Set ClusterFilePath -> WorkerAddr -> [ReusableWorker] -> Process Response
 fetchFilesToNode service sourceFiles destNode workers = fetchFiles (getFileManager service destNode) sourceFiles workers
 
-getNodes :: FileService -> [WorkerAddr]
-getNodes service = Map.keys managers where
-  (NodeLocalFileManagers managers) = service.managers
-
 deleteGlobalFile :: FileService -> VirtualFilePath -> Process Response
 deleteGlobalFile service file@(VirtualFilePath p) =
   if isNodeLocal service.config file then do
@@ -129,48 +123,34 @@ deleteGlobalFiles :: FileService -> [VirtualFilePath] -> Process [Response]
 deleteGlobalFiles  = mapM . deleteGlobalFile
 
 
-deleteFilesFromNode :: FileService-> WorkerAddr -> [VirtualFilePath]  -> Process Response
-deleteFilesFromNode service node files = deleteFiles (getFileManager service node) files
-
--- TODO rename
-doOnAllNodes :: FileService -> (WorkerAddr -> Process a) -> Process (Map WorkerAddr a)
-doOnAllNodes service go =
-  Map.fromList <$> mapM go' (getNodes service)
-  where
-    go' addr = (addr, ) <$> go addr
-
--- TODO: This will send requests to all nodes, but ideally should only send to the nodes that have at least one file
+-- | Delete all copies of the node-local files. All nodes are asked at the same
+-- time, and each deletes those that it has.
 deleteFilesFromAllNodes :: FileService -> [VirtualFilePath] -> Process (Map WorkerAddr Response)
-deleteFilesFromAllNodes service files = doOnAllNodes service $ \node -> do
+deleteFilesFromAllNodes service files = do
   unless (null globalFiles) $
     Log.err $ "FileService: deleteFilesFromAllNodes: expected node-local file, but got global: " <> show globalFiles
-  deleteFilesFromNode service node localFiles
+  -- Not 'Log.info', which takes seconds to lay out thousands of names.
+  unless (null localFiles) $
+    Log.text $ "Deleting files from all nodes: " <> Log.showText localFiles
+  mapConcurrently (`deleteFiles` localFiles) managers
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files
+    NodeLocalFileManagers managers = service.managers
 
-reserveFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> WorkerAddr -> Process Response
-reserveFilesOnNode service fileSizes addr = reserveFiles (getFileManager service addr) fileSizes
+-- | Reserve space on the node for a task's files, and count its input files as
+-- used (see 'reserveFiles').
+reserveFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> Set VirtualFilePath -> WorkerAddr -> Process Response
+reserveFilesOnNode service fileSizes inputs addr = reserveFiles (getFileManager service addr) fileSizes inputs
 
 registerFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> WorkerAddr -> Process Response
 registerFilesOnNode service fileSizes addr = registerFiles (getFileManager service addr) fileSizes
 
--- | Count the files on the node as used by one more task: until the count is
--- back at zero, they are not deleted to make room for others. Throws if the
--- count cannot be changed, since then the scheduler has lost track of the files.
-incrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
-incrementActiveFileUsages service files addr =
-  checkUsagesChanged "count files as used" addr
-    =<< incrementActiveUsages (getFileManager service addr) files
-
--- | Count the files on the node as used by one task fewer. Throws like
--- 'incrementActiveFileUsages'.
+-- | Count the files on the node as used by one task fewer. Throws if the count
+-- cannot be changed, since then the scheduler has lost track of the files.
 decrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
-decrementActiveFileUsages service files addr =
-  checkUsagesChanged "give back used files" addr
-    =<< decrementActiveUsages (getFileManager service addr) files
-
-checkUsagesChanged :: String -> WorkerAddr -> Response -> Process ()
-checkUsagesChanged request addr response = case response of
-  ChangeActiveUsagesSuccess -> pure ()
-  _ -> Log.throwError $
-    "Failed to " <> request <> " on " <> show addr <> ": " <> show response
+decrementActiveFileUsages service files addr = do
+  response <- decrementActiveUsages (getFileManager service addr) files
+  case response of
+    ChangeActiveUsagesSuccess -> pure ()
+    _ -> Log.throwError $
+      "Failed to give back used files on " <> show addr <> ": " <> show response

@@ -1,9 +1,10 @@
 -- | Unit tests. No cluster, no SLURM: @stack test@. Only 'TaskFilesTest',
--- 'ComputeValueTest', 'WriteFileAtomicTest', 'StoreFileTest' and
--- 'FileUsagesTest' touch the filesystem, in a temporary directory.
+-- 'ComputeValueTest', 'WriteFileAtomicTest', 'StoreFileTest', 'FileUsagesTest'
+-- and 'DeleteFilesTest' touch the filesystem, in a temporary directory.
 module Main where
 
 import Hyperion.Scheduler.Test.ComputeValueTest     qualified as ComputeValueTest
+import Hyperion.Scheduler.Test.DeleteFilesTest      qualified as DeleteFilesTest
 import Hyperion.Scheduler.Test.EstimateTest         qualified as EstimateTest
 import Hyperion.Scheduler.Test.FileUsagesTest       qualified as FileUsagesTest
 import Hyperion.Scheduler.Test.InputSummaryTest     qualified as InputSummaryTest
@@ -13,6 +14,7 @@ import Hyperion.Scheduler.Test.SharedTest           qualified as SharedTest
 import Hyperion.Scheduler.Test.StallDetectorTest    qualified as StallDetectorTest
 import Hyperion.Scheduler.Test.StorageStrategyTest  qualified as StorageStrategyTest
 import Hyperion.Scheduler.Test.StoreFileTest        qualified as StoreFileTest
+import Hyperion.Scheduler.Test.TakeTaskTest         qualified as TakeTaskTest
 import Hyperion.Scheduler.Test.TaskChainTest        qualified as TaskChainTest
 import Hyperion.Scheduler.Test.TaskDistributionTest qualified as TaskDistributionTest
 import Hyperion.Scheduler.Test.TaskFilesTest        qualified as TaskFilesTest
@@ -35,8 +37,10 @@ main = do
   StorageStrategyTest.runTest
   RunUntilTest.runTest
   FileUsagesTest.runTest
+  DeleteFilesTest.runTest
   WorkerPoolTest.runTest
   SharedTest.runTest
   RemoteServiceTest.runTest
   TaskDistributionTest.runTest
   StallDetectorTest.runTest
+  TakeTaskTest.runTest

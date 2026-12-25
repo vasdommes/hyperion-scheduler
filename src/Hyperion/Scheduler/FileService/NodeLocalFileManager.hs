@@ -14,9 +14,8 @@
 -- It can do the following things:
 -- - fetchFiles: fetch (Set NodeLocalFilePath) from other nodes to the local storage.
 -- - deleteFile: delete NodeLocalFilePath from the local storage.
--- - reserveFiles: reserve space for files to be fetched or created.
+-- - reserveFiles: reserve space for a task's files, to be fetched or created, and mark its input files as used.
 -- - registerFiles: register existing file sizes (e.g. created locally by some task).
--- - incrementActiveUsages: Mark files as currently used (e.g. input files for a task that will be submitted).
 -- - decrementActiveUsages: Decrement usage count (e.g. when a task finished).
 -- Fetched files with ActiveUsages = 0 can be deleted to free up space.
 --
@@ -40,7 +39,6 @@ module Hyperion.Scheduler.FileService.NodeLocalFileManager
   , deleteFiles
   , reserveFiles
   , registerFiles
-  , incrementActiveUsages
   , decrementActiveUsages
   ) where
 
@@ -54,8 +52,7 @@ import Control.Concurrent.STM                      (STM, TQueue, TVar,
 import Control.Distributed.Process                 (ProcessId, SendPort,
                                                     getSelfNode, getSelfPid,
                                                     link, newChan, receiveChan,
-                                                    sendChan, spawnLocal,
-                                                    unlink)
+                                                    sendChan, unlink)
 import Control.Distributed.Process.Async           (AsyncResult (..),
                                                     asyncLinked, cancelWait,
                                                     task)
@@ -67,6 +64,7 @@ import Control.Distributed.Process.ManagedProcess  (StatelessHandler,
                                                     shutdownHandler,
                                                     statelessInit,
                                                     statelessProcess)
+import Control.Exception                           (IOException)
 import Control.Monad                               (filterM, forM, forever,
                                                     guard, when)
 import Control.Monad.Catch                         (SomeException, bracket,
@@ -109,7 +107,8 @@ import Hyperion.Scheduler.FileService.FileSender   (FileSender,
 import Hyperion.Scheduler.FileService.FileSender   qualified as FileSender
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..))
 import Hyperion.Scheduler.FileService.RetryTimeout qualified as RetryTimeout
-import Hyperion.Scheduler.RemoteUtil               (withRemoteService)
+import Hyperion.Scheduler.RemoteUtil               (spawnForService,
+                                                    withRemoteService)
 import Hyperion.Scheduler.ReusableWorker           (ReusableWorker (..),
                                                     getNodeId,
                                                     runOnReusableWorker,
@@ -171,17 +170,25 @@ fetchFiles manager files workers = do
   else
     sendRequestAndGetResponse manager $ Fetch filteredFiles workers
 
+-- | Delete those of the files that the node has.
 deleteFiles :: NodeLocalFileManager -> [VirtualFilePath] -> Process Response
-deleteFiles manager files = sendRequestAndGetResponse manager $ Delete files
+deleteFiles manager files =
+  if null files then
+    return FileDeleted
+  else
+    sendRequestAndGetResponse manager $ Delete files
 
--- Reserve space for files to be fetched or created.
-reserveFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Process Response
-reserveFiles manager fileSizes = do
+-- | Reserve space for a task's files, to be fetched or created, and count those
+-- in the given set, its inputs, as used by one more task: until the count is back
+-- at zero, they are not deleted to make room for others. If the space cannot be
+-- reserved, nothing changes.
+reserveFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Set VirtualFilePath -> Process Response
+reserveFiles manager fileSizes inputs = do
   let localFiles = Map.filterWithKey (\p _ -> isNodeLocalV manager.config p) fileSizes
   if Map.null localFiles then
     return ReserveSuccess
   else
-    sendRequestAndGetResponse manager $ Reserve localFiles
+    sendRequestAndGetResponse manager $ Reserve localFiles $ Set.intersection inputs (Map.keysSet localFiles)
 
 -- Register existing file sizes (e.g. created locally by some task).
 registerFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Process Response
@@ -192,16 +199,6 @@ registerFiles manager fileSizes = do
     return RegisterSuccess
   else
     sendRequestAndGetResponse manager $ Register localFiles
-
--- Mark files as currently used by some task (e.g. input files).
-incrementActiveUsages :: NodeLocalFileManager -> Set VirtualFilePath -> Process Response
-incrementActiveUsages manager files = do
-  -- TODO: print error for global files?
-  let localFiles = Set.filter (isNodeLocalV manager.config) files
-  if Set.null localFiles then
-    return ChangeActiveUsagesSuccess
-  else
-    sendRequestAndGetResponse manager $ IncrementActiveUsages localFiles
 
 -- Decrement usage counter (e.g. for input files of a finished task).
 decrementActiveUsages :: NodeLocalFileManager -> Set VirtualFilePath -> Process Response
@@ -235,13 +232,12 @@ withNodeLocalFileManagers fileSenders nodesConfig go = evalContT $ do
 data Request
   = Fetch (Set ClusterFilePath) [ReusableWorker] (SendPort Response)
   | Delete [VirtualFilePath] (SendPort Response)
-  -- Reserve space for files of a certain size (to be fetched or created)
-  | Reserve (Map VirtualFilePath FileSize) (SendPort Response)
+  -- Reserve space for files of a certain size (to be fetched or created), and
+  -- count those in the set as used by one more task
+  | Reserve (Map VirtualFilePath FileSize) (Set VirtualFilePath) (SendPort Response)
   -- Register existing local files (created by some task)
   -- TODO: we can check file sizes by ourselves, but scheduler already has this information.
   | Register (Map VirtualFilePath FileSize) (SendPort Response)
-  -- TODO: use generic (AddActiveUsages Int ...)?
-  | IncrementActiveUsages (Set VirtualFilePath) (SendPort Response)
   | DecrementActiveUsages (Set VirtualFilePath) (SendPort Response)
   deriving (Generic, Binary, Show)
 
@@ -449,8 +445,6 @@ data FileState
   | FileFetchError
   -- File is being fetched.
   | FileFetching
-  -- File is being removed.
-  | FileRemoving
   deriving (Eq, Ord, Show)
 
 newtype ActiveUsages = ActiveUsages Int
@@ -563,13 +557,7 @@ instance Static (Binary (DownloadFileResult)) where
 
 -- Used internally, will be converted to Response =  FileDeleted | FileDoesNotExist | FileDeleteError
 data RemoveFileResult = RemoveSuccess | RemoveDoesNotExist | RemoveError
-  deriving (Generic, Binary, Show, Eq)
-
-instance Static (Binary (SendPort RemoveFileResult)) where
-  closureDict = static Dict
-
-instance Static (Binary (RemoveFileResult)) where
-  closureDict = static Dict
+  deriving (Show, Eq)
 
 -- Helper functions for local file manipulation.
 -- NB: You should filter files (e.g. remove all GlobalFilePath's) before calling these functions.
@@ -678,9 +666,6 @@ tryDownloadFile state timeStamp workerPool clusterFilePath = bracket acquire rel
             _                         -> return otherState'
         -- Process the other task's result
         action otherState
-      Just (FileRemoving, _, _) -> do
-        Log.err $ "Trying to fetch file that is being removed: " <> show clusterFilePath
-        return DownloadError
       -- This is a new file, need to actually fetch it
       Just (FileReserved, _, _) -> doFetch
       Nothing                   -> doFetch
@@ -714,73 +699,33 @@ tryDownloadFile state timeStamp workerPool clusterFilePath = bracket acquire rel
       modifyTVar' state.statsVar (<> zeroStats { maxTotalSize = getTotalSize fileStates })
     return res
 
+-- | Remove a file that the node has: one that a task has reserved here. For any
+-- other the disk is not asked, since requests to delete go to all nodes.
+--
+-- There can be thousands of files in a request, so there is no process and no log
+-- line for each: every one of them would wait for a turn of the node's threads.
 tryRemoveFile :: NodeLocalFileManagerConfig -> TVar FileStates -> VirtualFilePath -> Process RemoveFileResult
-tryRemoveFile config fileStatesVar file = bracket acquire release action where
-  -- RAII-style wrapping to make sure that the file does not hang in FileRemoving state forever.
-  -- For a new file, we set FileState = FileRemoving in the beginning remove it from the fileStateMap in the end (action or release).
-  -- If a file has been acquired by another task, we use the result of that task.
-
-  -- Return previous file state.
-  -- If this is a new file, set state to FileRemoving and return Nothing.
-  -- NB: no other function should set state=FileRemoving, otherwise our RAII won't work!
-  acquire :: Process (Maybe FileInfo)
-  acquire = liftIO $ atomically $ do
-    fileStates <- readTVar fileStatesVar
-    case lookupFileState file fileStates of
-      Just previousFileState -> return $ Just previousFileState
-      Nothing -> do
-        modifyTVar' fileStatesVar $ insertFileState file (FileRemoving, 0, 0)
-        return Nothing
-
-  -- TODO: shall we always delete the file from map? Or shall we remember delete errors?
-  release :: Maybe FileInfo -> Process ()
-  release _ = liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
-
-  action :: Maybe FileInfo -> Process RemoveFileResult
-  action previousFileState = do
-    res <- case previousFileState of
-      Just (FileFetching, _, _) -> do
-        Log.err $ "Trying to delete file that is being fetched: " <> show file
+tryRemoveFile config fileStatesVar file = do
+  fileStates <- liftIO $ readTVarIO fileStatesVar
+  case lookupFileState file fileStates of
+    Nothing -> return RemoveDoesNotExist
+    Just (FileFetching, _, _) -> do
+      Log.err $ "Trying to delete file that is being fetched: " <> show file
+      return RemoveError
+    Just (FileReserved, _, _) -> do
+      Log.err $ "Trying to delete file that is being reserved: " <> show file
+      return RemoveError
+    Just (_, _, usageCount) | usageCount > 0 -> do
+      Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
+      return RemoveError
+    -- FileCreated, FileFetched or FileFetchError
+    Just _ -> do
+      res <- removeFile config file `catch` \(e :: IOException) -> do
+        Log.err $ "Failed to delete file: " <> show (file, e)
         return RemoveError
-      Just (FileReserved, _, _) -> do
-        Log.err $ "Trying to delete file that is being reserved: " <> show file
-        return RemoveError
-      -- Wait until other task finishes removing
-      Just (FileRemoving, _, _) -> do
-        Log.info "Waiting for other task to finish removing" file
-        otherState <- liftIO $ atomically $ do
-          fileStates <- readTVar fileStatesVar
-          let otherState' = lookupFileState file fileStates
-          -- Wait
-          case otherState' of
-            Just (FileRemoving, _, _) -> retry
-            _                         -> return otherState'
-        -- TODO: just return RemoveDoesNotExist, assuming that other task removed the file successfully?
-        -- Or store all removed files in fileStatesVar too?
-        action otherState
-      Just (_, _, usageCount) ->
-        if usageCount > 0 then do
-          Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
-          return RemoveError
-        else
-          doRemove
-      Nothing  -> do
-        res <- doRemove
-        when (res /= RemoveDoesNotExist) $
-          Log.warn "Tried to delete unknown file" (res, file)
-        return res
-    return res
-
-  doRemove :: Process RemoveFileResult
-  doRemove = do
-    let description = "Delete " <> show file
-    maybeRes <- runWithRetryTimeout config.retryPolicy description $ removeFile config file
-    let res = fromMaybe RemoveError maybeRes
-    case res of
-      RemoveError -> pure ()
-      _ -> liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
-    return res
-
+      -- Also after a failure, when the file still takes up space: nobody asks again.
+      liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
+      return res
 
 -- stats -> stats <> stats'
 addToStatsVar :: MonadIO m => TVar Stats -> Stats -> m ()
@@ -789,7 +734,6 @@ addToStatsVar sVar s' = liftIO $ atomically $ modifyTVar' sVar (<> s')
 deleteFileAndUpdateStats :: NodeLocalFileManagerConfig -> State -> VirtualFilePath -> Process Response
 deleteFileAndUpdateStats config state file = do
   (time, res) <- measureRealTime $ tryRemoveFile config state.fileStatesVar file
-  Log.text $ "Deleted: " <> Log.showText (res, time, file)
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time, maxDeleteFileTime = time }
   case res of
     RemoveSuccess -> do
@@ -914,16 +858,19 @@ reserveFilesAndUpdateStats
   :: NodeLocalFileManagerConfig
   -> State
   -> Map VirtualFilePath FileSize
+  -> Set VirtualFilePath
   -> Process Response
-reserveFilesAndUpdateStats config state fileSizeMap = do
+reserveFilesAndUpdateStats config state fileSizeMap inputs = do
   let
     tryReserve :: VirtualFilePath -> FileSize -> Either String FileStates -> Either String FileStates
     tryReserve _ _ (Left err) = Left err
     tryReserve path size (Right fileStates) =
       case eitherNewState of
         Left err        -> Left err
-        Right fileState -> Right $ insertFileState path fileState fileStates
+        Right (fileState, size', usages) ->
+          Right $ insertFileState path (fileState, size', usages + newUsages) fileStates
       where
+        newUsages = if path `Set.member` inputs then 1 else 0
         eitherNewState = case lookupFileState path fileStates of
           Nothing -> Right (FileReserved, size, 0)
           Just oldState@(oldState', _, _) -> case oldState' of
@@ -1175,7 +1122,7 @@ downloadLoop config (FileSenders senderMap) queue = do
         let
           description = "Fetch " <> show clusterFilePath
           (nodeQueue, _) = nodeLoopMap ! node
-        TPrioQueue.write nodeQueue (timeStamp, description, filePath, workerPool, resVar)
+        liftIO $ atomically $ TPrioQueue.write nodeQueue (timeStamp, description, filePath, workerPool, resVar)
 
 -- | NodeLocalFileManager main loop, runs on worker node, listens to requests and processes them asynchronously
 mainLoop :: NodeLocalFileManagerConfig -> FileSenders -> SendPort StartupResponse -> Process ()
@@ -1281,7 +1228,7 @@ mainLoop config fileSenders startupPort = do
     -- Process in separate thread.
     -- TODO: limit maxThreads.
     -- TODO set timeout to kill hanging requests?
-    processRequestAsync activeRequestCountVar responsePort getResponse = spawnLocal $
+    processRequestAsync activeRequestCountVar responsePort getResponse = spawnForService selfPid $
       withActiveCounter activeRequestCountVar $ do
         response <- getResponse
         Log.info "Sending Response" (responsePort, response)
@@ -1290,7 +1237,11 @@ mainLoop config fileSenders startupPort = do
 
     processRequest :: ReusableWorker -> StatelessHandler () Request
     processRequest localWorker request s = do
-      Log.info "Received Request" request
+      case request of
+        -- There can be thousands of names, the same for all nodes. Writing them out here
+        -- would hold up the next requests, so the file service does it, once.
+        Delete filePaths _ -> Log.info "Received Request: Delete, number of files" (length filePaths)
+        _                  -> Log.info "Received Request" request
       _ <- case request of
         Fetch filePaths workers responsePort ->
           processRequestAsync activeFetchRequestCountVar responsePort $
@@ -1298,15 +1249,12 @@ mainLoop config fileSenders startupPort = do
         Delete filePaths responsePort ->
           processRequestAsync activeDeleteRequestCountVar responsePort $
           deleteFilesAndUpdateStats config state filePaths
-        Reserve fileSizeMap responsePort ->
+        Reserve fileSizeMap inputs responsePort ->
           processRequestAsync activeReserveRequestCountVar responsePort $
-          reserveFilesAndUpdateStats config state fileSizeMap
+          reserveFilesAndUpdateStats config state fileSizeMap inputs
         Register fileSizeMap responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           registerFilesAndUpdateStats config state fileSizeMap
-        IncrementActiveUsages files responsePort ->
-          processRequestAsync activeRegisterRequestCountVar responsePort $
-          addUsagesAndUpdateStats (ActiveUsages 1) state files
         DecrementActiveUsages files responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           addUsagesAndUpdateStats (ActiveUsages (-1)) state files
